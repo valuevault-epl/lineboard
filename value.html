@@ -117,7 +117,7 @@ details.settings summary { cursor: pointer; font-weight: 600; font-size: 13px; }
     <div>
       <div class="eyebrow">Line Board</div>
       <h1>Odds <span>check</span></h1>
-      <p>One tap pulls current prices from <span id="booklist">TAB, Sportsbet and Betfair</span>, then checks every head to head, line and total against the board's win chances. Nothing updates on its own, so you only use credits when you tap.</p>
+      <p>One tap pulls current prices from <span id="booklist">TAB, Sportsbet, Betfair and Pinnacle</span>, then checks every head to head, line and total against the board's win chances. Nothing updates on its own, so you only use credits when you tap.</p>
     </div>
     <a class="back" href="./">← Back to the board</a>
   </header>
@@ -162,7 +162,7 @@ details.settings summary { cursor: pointer; font-weight: 600; font-size: 13px; }
   <div id="results" class="league" aria-live="polite"></div>
 
   <footer class="foot">
-    <p>How it works: for each selection the page takes the best price across the six bookmakers (Betfair after your commission) and works out the model's expected return at that price, using the same win chances, line and total maths as the board. "Take at" is the lowest price worth betting at your minimum edge. Stakes use the Kelly settings you saved on the board.</p>
+    <p>How it works: for each selection the page takes the best price across the bookmakers (Betfair after your commission; Pinnacle, which doesn't take Australian customers, always comes with the best Sportsbet, TAB or Betfair price as well) and works out the model's expected return at that price, using the same win chances, line and total maths as the board. "Take at" is the lowest price worth betting at your minimum edge. Stakes use the Kelly settings you saved on the board.</p>
     <p>Lines and totals: bookmakers often hang different lines, so each side shows the line and price with the best expected return, and the other books' lines under it.</p>
     <p>Games that have already started are skipped, because the board's numbers are pre-game. Odds come from The Odds API and can be a minute or two behind the bookmakers' own sites, so check the price before you bet.</p>
   </footer>
@@ -174,13 +174,16 @@ details.settings summary { cursor: pointer; font-weight: 600; font-size: 13px; }
 // PAUSED_BOOKS: bookies switched off for now (user asked 17 Nov 2026: no PointsBet, Ladbrokes or Neds). Nothing is
 // fetched from them and saved prices from them are ignored. Empty the list to bring them back (matchups.html has its own).
 const PAUSED_BOOKS = ['pointsbetau', 'ladbrokes_au', 'neds'];
-const BOOKS = [['tab', 'TAB'], ['sportsbet', 'Sportsbet'], ['betfair_ex_au', 'Betfair'], ['pointsbetau', 'PointsBet'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds']]
+// Pinnacle (added 30 Nov 2026, user asked): the sharpest bookie, in the odds API's EU group. It doesn't take Australian
+// customers, so when it has the best price the best at Sportsbet/TAB/Betfair is shown with it (MAIN_BOOKS backup).
+// Up to 10 bookies count as one region, so it costs no extra credits.
+const BOOKS = [['tab', 'TAB'], ['sportsbet', 'Sportsbet'], ['betfair_ex_au', 'Betfair'], ['pointsbetau', 'PointsBet'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds'], ['pinnacle', 'Pinnacle']]
   .filter(b => !PAUSED_BOOKS.includes(b[0]));
 const BOOK_NAME = Object.fromEntries(BOOKS);
 { const el = document.getElementById('booklist'), n = BOOKS.map(b => b[1]); if (el) el.textContent = n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : n.join(''); }
-// When the best price is at PointsBet, Ladbrokes or Neds, the best of these is shown as well
+// When the best price is at Pinnacle (or PointsBet, Ladbrokes or Neds), the best of these is shown as well
 const MAIN_BOOKS = ['sportsbet', 'tab', 'betfair_ex_au'];
-const BOOK_SHORT = { tab: 'TAB', sportsbet: 'SB', betfair_ex_au: 'BF', pointsbetau: 'PB', ladbrokes_au: 'LB', neds: 'Neds' };
+const BOOK_SHORT = { tab: 'TAB', sportsbet: 'SB', betfair_ex_au: 'BF', pointsbetau: 'PB', ladbrokes_au: 'LB', neds: 'Neds', pinnacle: 'PIN' };
 const SPORT = { nbl: 'basketball_nbl', nba: 'basketball_nba', nfl: 'americanfootball_nfl', cfb: 'americanfootball_ncaaf' };
 const LNAME = { nbl: 'NBL', nba: 'NBA', nfl: 'NFL', cfb: 'CFB' };
 const MARKETS = [['h2h', 'Head to head'], ['spreads', 'Lines'], ['totals', 'Totals']];

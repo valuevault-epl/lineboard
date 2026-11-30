@@ -1032,7 +1032,8 @@ async function showPlayer(pid, gid) {
       const o = PLAYER_PROPS[+tr.dataset.pq];
       if (!o) return;
       prefs.stat = o.stat; save();
-      Object.assign(PV, { kStat: o.stat, k: Math.floor(o.best.point) + 1, side: o.side, odds: o.best.eff.toFixed(2), book: o.best.book });
+      const q = takeQ(o);
+      Object.assign(PV, { kStat: o.stat, k: Math.floor(q.point) + 1, side: o.side, odds: q.eff.toFixed(2), book: q.book });
       const y = window.scrollY; render(); window.scrollTo(0, y);
     }));
     $('#kin').addEventListener('change', e => {
@@ -1278,11 +1279,15 @@ const ODDS_API = 'https://api.the-odds-api.com/v4/sports/basketball_nba/';
 // fetched from them, saved or synced prices from them are ignored, and they're off the bet slip's bookie list.
 // Empty the list to bring them back (value.html has its own).
 const PAUSED_BOOKS = ['pointsbetau', 'ladbrokes_au', 'neds'];
-const ALL_BOOKS = [['sportsbet', 'Sportsbet'], ['tab', 'TAB'], ['pointsbetau', 'PointsBet'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds'], ['betfair_ex_au', 'Betfair']];
+// Pinnacle (added 30 Nov 2026, user asked): the sharpest bookie (lowest margins), in the odds API's EU group. It doesn't
+// take Australian customers, so when it has the best price the best at Sportsbet/TAB/Betfair is shown as well and the
+// + puts that one on the slip (REF_BOOKS). Up to 10 bookies count as one region, so it costs no extra credits.
+const ALL_BOOKS = [['sportsbet', 'Sportsbet'], ['tab', 'TAB'], ['pointsbetau', 'PointsBet'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds'], ['betfair_ex_au', 'Betfair'], ['pinnacle', 'Pinnacle']];
+const REF_BOOKS = ['pinnacle'];                               // prices to compare with, not bookies you bet at
 const BOOKS = ALL_BOOKS.filter(b => !PAUSED_BOOKS.includes(b[0]));
 const BOOK_NAME = Object.fromEntries(ALL_BOOKS);                // names kept for bets placed before a pause
 const BOOK_LIST = (n => n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1] : n.join(''))(BOOKS.map(b => b[1]));
-const BOOK_SHORT = { sportsbet: 'SB', tab: 'TAB', pointsbetau: 'PB', ladbrokes_au: 'LB', neds: 'Neds', betfair_ex_au: 'BF' };
+const BOOK_SHORT = { sportsbet: 'SB', tab: 'TAB', pointsbetau: 'PB', ladbrokes_au: 'LB', neds: 'Neds', betfair_ex_au: 'BF', pinnacle: 'PIN' };
 const MAIN_BOOKS = ['sportsbet', 'tab', 'betfair_ex_au'];     // as on the odds check: a backup when the best is elsewhere
 const PROP_MKTS = [['pts', 'player_points'], ['reb', 'player_rebounds'], ['ast', 'player_assists'], ['tpm', 'player_threes'],
   ['pra', 'player_points_rebounds_assists'], ['pr', 'player_points_rebounds'], ['pa', 'player_points_assists'],
@@ -1527,10 +1532,13 @@ function whenTxt(ms) {
   const d = new Date(ms), t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   return Date.now() - ms > 12 * 3600e3 ? d.toLocaleDateString([], { weekday: 'short' }) + ' ' + t : t;
 }
+// the price you'd actually take: the best one, or its backup when the best is at Pinnacle (REF_BOOKS)
+const takeQ = o => REF_BOOKS.includes(o.best.book) && o.backup ? o.backup : o.best;
 // open a priced bet on the player page with the line, side and price filled in
 function openProp(o) {
   prefs.stat = o.stat; save();
-  Object.assign(PV, { pid: o.pid, kStat: o.stat, k: Math.floor(o.best.point) + 1, side: o.side, odds: o.best.eff.toFixed(2), book: o.best.book, without: '' });
+  const q = takeQ(o);
+  Object.assign(PV, { pid: o.pid, kStat: o.stat, k: Math.floor(q.point) + 1, side: o.side, odds: q.eff.toFixed(2), book: q.book, without: '' });
   location.hash = `#/p/${o.pid}/${o.gid}`;
 }
 
@@ -1540,7 +1548,7 @@ async function getProps(gids, markets) {
   PROP_BUSY = true;
   const say = (t, cls = '') => { const el = $('#propmsg'); if (el) { el.className = 'note ' + cls; el.textContent = t; } };
   const btn = $('#propgo'); if (btn) btn.disabled = true;
-  let used = 0, nRows = 0, failed = '';
+  let used = 0, nRows = 0, nPin = 0, failed = '';
   const notes = [], none = [], missing = [], got = [];
   try {
     say('Finding the games at the bookies (free)…');
@@ -1567,13 +1575,14 @@ async function getProps(gids, markets) {
       markets.forEach(m => { mt[m] = now; });
       PROPS.games[gid] = { at: now, mt, rows: [...keep, ...rows] };
       nRows += rows.length;
+      nPin += rows.filter(r => REF_BOOKS.includes(r[0])).length;
     }
   } catch (err) { failed = err.message; }
   PROPS.at = Date.now();
   const saved = saveProps();
   const left = creditsLeft();
   PROP_MSG = { cls: failed ? 'err' : got.length ? 'ok' : '', text: [
-    got.length ? `Got ${nRows} prices for ${got.length} game${got.length > 1 ? 's' : ''}.` : '',
+    got.length ? `Got ${nRows} prices for ${got.length} game${got.length > 1 ? 's' : ''}${nPin ? ` (${nPin} from Pinnacle)` : '; Pinnacle had none of these markets'}.` : '',
     `Used ${used} credit${used === 1 ? '' : 's'}${left != null ? `, ${left} left this month` : ''}.`,
     none.length ? `No props posted yet at these bookies for ${none.join(', ')} (they usually go up the day before).` : '',
     missing.length ? `The odds API doesn't list ${missing.join(', ')} yet.` : '',
@@ -1659,18 +1668,18 @@ function showProps() {
       const others = o.quotes.filter(q => q !== b).slice(0, 4).map(q => quoteTxt(q, b.point)).join(' · ');
       return `<tr class="click" data-o="${i}"><td><span class="pname">${esc(o.pl.name)}</span> <span class="badge pos">${o.pl.pos}</span> ${statusBadge(o.ge)}${(m => m == null ? '' : `<span class="badge bad">started${m >= 0 ? ` ${m} min ago` : ''}</span>`)(startedAgo(o.g))}<span class="sub">${esc(o.pl.team)} ${o.pl.team === o.g.home ? 'vs' : '@'} ${esc(o.ge.opp)} · ${esc(o.g.tip)}</span></td>
         <td style="white-space:nowrap"><b>${o.side === 'over' ? 'Over' : 'Under'} ${lineTxt(b.point)}</b> ${STAT[o.stat].short}${o.alt ? ' <span class="badge">alt</span>' : ''}${others ? `<span class="sub">${esc(others)}</span>` : ''}</td>
-        <td class="n"><b>${b.price.toFixed(2)}</b><span class="sub">${esc(BOOK_NAME[b.book] || b.book)}</span>${o.backup ? `<span class="sub">or ${esc(quoteTxt(o.backup, b.point))} (${sgn(100 * o.backup.ev, 1)}%)</span>` : ''}</td>
+        <td class="n"><b>${b.price.toFixed(2)}</b><span class="sub">${esc(BOOK_NAME[b.book] || b.book)}</span>${o.backup ? `<span class="sub">or ${esc(quoteTxt(o.backup, b.point))} (${sgn(100 * o.backup.ev, 1)}%${o.backup.ev < edge ? ', under your min' : ''})</span>` : REF_BOOKS.includes(b.book) ? '<span class="sub">not at SB/TAB/BF</span>' : ''}</td>
         <td class="n" style="${heatP(b.prob.win)}">${pct(b.prob.win)}<span class="sub">fair ${fmt(fair, 2)}</span></td>
         <td class="n">${evTxt(b.ev)}</td>
         <td class="n" style="${o.R ? heatRank(o.R.rank, o.R.of) : ''}">${o.R ? ord(o.R.rank) : '–'}<span class="sub">${esc(rankSub(o.R))}</span></td>
         <td class="n">${fmt(o.mu)}<span class="sub">${sgn(gapOf(o, b.point), 1)} past line</span><span class="sub">avg ${fmt(seasonAvg(o.pl, o.stat))}</span></td>
         <td class="n" data-hit="${tok}-${i}"><span class="small">…</span></td>
-        <td><button class="addbtn" type="button" data-add="${i}" data-key="${esc([o.gid, o.pid, o.stat, o.side, b.point].join('|'))}" aria-label="Add ${esc(o.pl.name)} ${o.side} ${lineTxt(b.point)} to the slip">+</button></td></tr>`;
+        <td><button class="addbtn" type="button" data-add="${i}" data-key="${esc([o.gid, o.pid, o.stat, o.side, takeQ(o).point].join('|'))}" aria-label="Add ${esc(o.pl.name)} ${o.side} ${lineTxt(takeQ(o).point)} at ${esc(BOOK_NAME[takeQ(o).book] || takeQ(o).book)} to the slip">+</button></td></tr>`;
     }).join('') || `<tr><td colspan="9" class="small">Nothing matches these filters${prefs.propView === 'value' ? ` at a ${+(edge * 100).toFixed(1)}%+ edge with the projection that far past the line` : ''}.</td></tr>`}
     </tbody></table></div>
     ${rows.length > shown.length ? `<p class="note">Showing the top ${shown.length} of ${rows.length}.</p>` : ''}
     <p class="note"><b>Edge</b> = the model's expected return at the best price (Betfair after commission); <b>value only</b> shows edges at or above your minimum.
-      <b>Proj past the line</b> = how far tonight's projection is beyond the line in your bet's direction (over: projection − line; under: line − projection), in points, rebounds and so on; value only also needs at least your minimum for that stat (Others = PRA, the other combos, steals and blocks). If the best price's line is too close, the best price that passes is shown instead. Model = chance from tonight's projection (the same numbers as the player pages, projected game script), assuming he plays, because bets are void if he doesn't take the court. Main lines: each bookie's own line competes and the best return is shown, with the other books under the bet; “or SB …” is the best at Sportsbet/TAB/Betfair when the top price is elsewhere.</p>
+      <b>Proj past the line</b> = how far tonight's projection is beyond the line in your bet's direction (over: projection − line; under: line − projection), in points, rebounds and so on; value only also needs at least your minimum for that stat (Others = PRA, the other combos, steals and blocks). If the best price's line is too close, the best price that passes is shown instead. Model = chance from tonight's projection (the same numbers as the player pages, projected game script), assuming he plays, because bets are void if he doesn't take the court. Main lines: each bookie's own line competes and the best return is shown, with the other books under the bet; “or SB …” is the best at Sportsbet/TAB/Betfair when the top price is elsewhere. Pinnacle is the sharpest bookie (lowest margins) and doesn't take Australian customers, so when it has the top price the <b>+</b> puts the Sportsbet/TAB/Betfair price on your slip; edge and value only still go by the top price.</p>
     <p class="note"><b>Opp rank</b> = where tonight's opponent ranks among all 30 teams for conceding that stat to his position (1st = gives up the most, as on Leaderboards › Conceded). <b>Top 8</b> suits overs, <b>bottom 8</b> unders. Per-position defence numbers are mostly noise this early in a season, and the model % already includes the (shrunk) matchup effect, so the rank filter narrows the list; it doesn't add edge on its own.</p>
     <p class="note">The projections have been checked against real box scores, never against bookie prop prices (there's no price history), so treat edges as a shortlist rather than proven value. Edges of 15%+ usually mean the bookie knows something the model doesn't (a minutes limit, a role change, late injury news) - check the news before betting.${unmatched.length ? ` Not matched to a player on the slate: ${esc(unmatched.slice(0, 8).join(', '))}${unmatched.length > 8 ? ` and ${unmatched.length - 8} more` : ''}.` : ''}</p>
   </section>`;
@@ -1705,7 +1714,7 @@ function showProps() {
     e.stopPropagation();
     const o = shown[+btn.dataset.add];
     if (SLIP.some(l => l.id === btn.dataset.key)) { SLIP = SLIP.filter(l => l.id !== btn.dataset.key); saveSlip(); renderSlip(); toast('Taken off your slip.'); }
-    else addToSlip({ pid: o.pid, gid: o.gid, stat: o.stat, side: o.side, line: o.best.point, odds: o.best.price, book: o.best.book });
+    else { const q = takeQ(o); addToSlip({ pid: o.pid, gid: o.gid, stat: o.stat, side: o.side, line: q.point, odds: q.price, book: q.book }); }
     refreshAddButtons();
   }));
   refreshAddButtons();
@@ -1736,7 +1745,7 @@ function playerPropsPanel(pid, gid) {
     ${list.map((o, i) => {
       const others = o.quotes.filter(q => q !== o.best).slice(0, 4).map(q => quoteTxt(q, o.best.point)).join(' · ');
       return `<tr class="click" data-pq="${i}"><td style="white-space:nowrap"><b>${o.side === 'over' ? 'Over' : 'Under'} ${lineTxt(o.best.point)}</b> ${STAT[o.stat].short}${o.alt ? ' <span class="badge">alt</span>' : ''}${others ? `<span class="sub">${esc(others)}</span>` : ''}</td>
-        <td class="n"><b>${o.best.price.toFixed(2)}</b><span class="sub">${esc(BOOK_NAME[o.best.book] || o.best.book)}</span></td>
+        <td class="n"><b>${o.best.price.toFixed(2)}</b><span class="sub">${esc(BOOK_NAME[o.best.book] || o.best.book)}</span>${o.backup ? `<span class="sub">or ${esc(quoteTxt(o.backup, o.best.point))} (${sgn(100 * o.backup.ev, 1)}%)</span>` : REF_BOOKS.includes(o.best.book) ? '<span class="sub">not at SB/TAB/BF</span>' : ''}</td>
         <td class="n" style="${heatP(o.best.prob.win)}">${pct(o.best.prob.win)}</td><td class="n">${evTxt(o.best.ev)}</td></tr>`;
     }).join('')}</tbody></table></div>
     <p class="note">From your last check on the Props tab, priced with tonight's projection (projected game script). Tap one to put its line and price into the chart, ladder and price check below.</p></section>`;
