@@ -266,6 +266,9 @@ body { padding-bottom: 72px; }
 .ghead .score { font: 600 13px var(--mono); }
 .ghead .small { margin: 0; }
 .st.live { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
+.st.inj { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.injw { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; padding: 6px 9px; border-radius: 8px; border-left: 3px solid var(--warn); background: var(--warn-soft); font-size: 12.5px; }
+.injw b { color: var(--warn); }
 .betcard.prac { border-style: dashed; border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
 .pracsw { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: 14px; font-weight: 700; cursor: pointer; }
 .pracsw input { width: 18px; height: 18px; margin: 0; accent-color: var(--warn); }
@@ -1786,13 +1789,13 @@ function setPractice(on) {
 const sideTxt = l => `${l.side === 'over' ? 'Over' : 'Under'} ${lineTxt(l.line)} ${STAT[l.stat] ? STAT[l.stat].short : l.stat}`;
 const whenFull = iso => { const d = new Date(iso); return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
 let TOAST_T = null;
-function toast(msg, undo) {
+function toast(msg, undo, ms) {
   const el = $('#toast');
   el.textContent = msg;
   if (undo) { const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Undo'; b.onclick = () => { el.hidden = true; undo(); }; el.appendChild(b); }
   el.hidden = false;
   clearTimeout(TOAST_T);
-  TOAST_T = setTimeout(() => { el.hidden = true; }, undo ? 8000 : 2600);
+  TOAST_T = setTimeout(() => { el.hidden = true; }, ms || (undo ? 8000 : 2600));
 }
 
 // a leg: the bet plus a snapshot of everything the board said about it when it went on the slip
@@ -1984,8 +1987,8 @@ const ESPN_SUM = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/s
 const ESPN_BOX = {};
 // { final, state: pre|in|post, detail: '5:32 - 3rd', score: { home: {team, score}, away }, p: { pid: {min, pts, ...} } }
 async function espnBox(gid, maxAge = 3 * 60e3) {
-  const c = ESPN_BOX[gid];
-  if (c && (c.final || Date.now() - c.at < maxAge)) return c;
+  const c = ESPN_BOX[gid];       // a final box is kept for good once it was taken well after the buzzer
+  if (c && ((c.final && c.at - c.end >= RECHECK_AFTER) || Date.now() - c.at < maxAge)) return c;
   try {
     const r = await fetch(ESPN_SUM + encodeURIComponent(gid), { cache: 'no-store' });
     if (!r.ok) return null;
@@ -1993,28 +1996,114 @@ async function espnBox(gid, maxAge = 3 * 60e3) {
     const comp = ((d.header || {}).competitions || [])[0] || {};
     const st = (comp.status || {}).type || {}, score = {};
     for (const t of comp.competitors || []) score[t.homeAway] = { team: (t.team || {}).abbreviation || '', score: t.score ?? '' };
-    const out = { at: Date.now(), final: !!st.completed, state: st.state || '', detail: st.shortDetail || st.detail || '', score, p: {} };
+    const out = { at: Date.now(), final: !!st.completed, state: st.state || '', detail: st.shortDetail || st.detail || '',
+      period: +((comp.status || {}).period || 0), score, p: {}, last: {}, inj: {} };
     for (const t of ((d.boxscore || {}).players || [])) for (const s of (t.statistics || []).slice(0, 1)) {
       const K = s.keys || [];
       for (const a of s.athletes || []) {
         if (a.didNotPlay || !a.stats || !a.stats.length || !a.athlete) continue;
         const n = k => { const i = K.indexOf(k); return i < 0 ? 0 : parseInt(String(a.stats[i]).split('-')[0], 10) || 0; };
         out.p[String(a.athlete.id)] = { min: n('minutes'), pts: n('points'), reb: n('rebounds'), ast: n('assists'),
-          tpm: n('threePointFieldGoalsMade-threePointFieldGoalsAttempted'), stl: n('steals'), blk: n('blocks'), tov: n('turnovers') };
+          tpm: n('threePointFieldGoalsMade-threePointFieldGoalsAttempted'), stl: n('steals'), blk: n('blocks'), tov: n('turnovers'),
+          st: a.starter ? 1 : 0, ej: a.ejected ? 1 : 0 };
       }
+    }
+    // each player's last play of the game so far (shot, rebound, foul, being subbed off...): [quarter, clock]
+    for (const pl of d.plays || []) {
+      const q = +((pl.period || {}).number || 0), clk = (pl.clock || {}).displayValue || '';
+      for (const x of pl.participants || []) if (x.athlete && x.athlete.id) out.last[String(x.athlete.id)] = [q, clk];
+    }
+    // when the game ended: the last play's wall clock (else when this app first saw it final)
+    if (out.final) out.end = Date.parse(((d.plays || []).slice(-1)[0] || {}).wallclock || '') || (c && c.final && c.end) || out.at;
+    // ESPN's injury list as it stands now (a status updated after tip-off is about this game)
+    for (const t of d.injuries || []) for (const x of t.injuries || []) if (x.athlete && x.athlete.id) {
+      const dt = x.details || {};
+      out.inj[String(x.athlete.id)] = { st: x.status || '', what: [dt.type, dt.detail].filter(w => w && w !== 'Not Specified').join(' '), at: Date.parse(x.date || '') || 0 };
     }
     return (ESPN_BOX[gid] = out);
   } catch (e) { return null; }
 }
+const legStat = (l, row) => STAT[l.stat].parts.reduce((t, s) => t + (row[s] || 0), 0);
+// the full-time grade. A leg settled live (l.live) is checked again here with the final box score, in case the
+// scorers took a rebound or assist away (or added one) after it was settled. A grade from a box score taken within
+// RECHECK_AFTER of the final buzzer is looked at once more after that (l.recheck). A changed result is kept in l.fixed.
+const RECHECK_AFTER = 30 * 60e3;
 function gradeLeg(l, box) {
-  const row = box.p[l.pid];
+  const row = box.p[l.pid], was = l.live || l.recheck ? { status: l.status, actual: l.actual, how: l.live ? 'live' : 'at the buzzer' } : null;
   l.gradedAt = new Date().toISOString();
-  if (!row) { l.status = 'Void'; l.why = 'did not play'; l.actual = null; return; }
-  const v = STAT[l.stat].parts.reduce((t, s) => t + (row[s] || 0), 0);
-  l.actual = v; l.min_played = row.min;
-  if (v === l.line) { l.status = 'Void'; l.why = 'push'; return; }
-  l.status = (v > l.line) === (l.side === 'over') ? 'Won' : 'Lost';
-  delete l.why;
+  delete l.live; delete l.recheck;
+  if (box.end && box.at - box.end < RECHECK_AFTER) l.recheck = true;
+  if (!row) { l.status = 'Void'; l.why = 'did not play'; l.actual = null; }
+  else {
+    const v = legStat(l, row);
+    l.actual = v; l.min_played = row.min;
+    if (v === l.line) { l.status = 'Void'; l.why = 'push'; }
+    else { l.status = (v > l.line) === (l.side === 'over') ? 'Won' : 'Lost'; delete l.why; }
+  }
+  if (was && was.status !== l.status) {
+    l.fixed = { was: was.status, live: was.actual, how: was.how };
+    note(`Full-time check changed a result: ${l.name} ${sideTxt(l)} is now ${l.status.toLowerCase()} (${l.actual ?? 'no'} ${STAT[l.stat].short} at full time; it was settled ${was.status.toLowerCase()} ${was.how} on ${was.actual}).`);
+  }
+}
+// settling before the end (user asked 1 Dec 2026): once the live number is past the line an over has won and an
+// under has lost, whatever happens next. The leg keeps l.live until the full-time check (gradeLeg); l.early = when.
+function earlyGrade(l, box) {
+  const row = box.p[l.pid];
+  if (!row) return false;
+  const v = legStat(l, row);
+  if (!(v > l.line)) return false;
+  l.status = l.side === 'over' ? 'Won' : 'Lost'; l.actual = v; l.min_played = row.min;
+  l.live = true; l.early = l.gradedAt = new Date().toISOString(); delete l.why;
+  return true;
+}
+// ...and if the scorers take it back below the line while the game is still on, the leg goes back to pending
+function unEarly(l, box) {
+  const row = box.p[l.pid];
+  if (!row || legStat(l, row) > l.line) return false;
+  note(`${l.name}'s ${STAT[l.stat].short} went back to ${legStat(l, row)} (a stat correction), so ${sideTxt(l)} is pending again.`);
+  l.status = 'Pending'; l.actual = null; delete l.live; delete l.early;
+  return true;
+}
+
+// ---- first-half injuries on overs (user asked 1 Dec 2026: bookies refund an over when the player is injured before
+// half-time and takes no further part). ESPN never says "injured" in a game, so it's read from the play-by-play: the
+// player's last play (shot, rebound, foul, being subbed off...) came in the 1st or 2nd quarter, and the game is past
+// half-time. Before the 4th quarter it's only "not back yet"; from the 4th (or at full time) it's saved on the leg as
+// l.exit1h = { at: 'Q2 1:28', min, likely, inj } (false = checked at full time, nothing). In Nov 2026 games every
+// starter who did this was hurt (Jaylen Brown, Edey, Avdija, Caleb Martin...); bench players often just weren't used
+// again, so 'likely' = a starter tonight, a 20+ minute player, or on ESPN's injury list with an update after tip-off.
+function exit1h(l, bx) {
+  if (!bx || !bx.last || l.side !== 'over' || l.status === 'Won' || l.status === 'Void') return null;
+  const row = bx.p[l.pid], last = bx.last[l.pid];
+  if (!row || !last || last[0] > 2 || row.ej || !(bx.state === 'post' || bx.period >= 3)) return null;
+  const tip = Date.parse(l.tip_iso) || 0, j = bx.inj && bx.inj[l.pid];
+  const inj = j && j.at > tip && j.at < tip + 12 * 3600e3 ? j.st + (j.what ? ' (' + j.what + ')' : '') : '';
+  return { at: `Q${last[0]} ${last[1]}`, min: row.min, sure: bx.state === 'post' || bx.period >= 4,
+    likely: !!(row.st || inj || Math.max(l.avg_min || 0, l.min || 0) >= 20), inj };
+}
+function trackExit(l, bx) {                      // keeps l.exit1h up to date from a box score; true if it changed
+  if (!bx || !bx.last || l.side !== 'over' || l.manual) return false;
+  const x = exit1h(l, bx), old = l.exit1h;
+  const nv = x && x.sure ? { at: x.at, min: x.min, likely: x.likely, inj: x.inj } : bx.final || (!x && old) ? false : old;
+  if (canon(nv) === canon(old)) return false;
+  if (nv && !old) note(`Injury watch: ${l.name} left at ${nv.at} and hasn't come back${nv.likely ? ' - looks like an injury' : ''}. Your ${sideTxt(l)} may get an injury refund - check your bookie.`);
+  if (nv === undefined) delete l.exit1h; else l.exit1h = nv;
+  return true;
+}
+// what the app has to tell you after a check (settled bets, changed results, injuries): one toast, from the Bets tab
+let NOTES = [];
+const note = s => { if (!NOTES.includes(s)) NOTES.push(s); };
+function flushNotes(first) {
+  const s = (first ? [first] : []).concat(NOTES); NOTES = [];
+  if (s.length) toast(s.join(' '), null, Math.min(15000, 3000 + 2500 * s.length));
+}
+function noteSettled(before) {                   // bets that just went from pending to a result, in one line
+  const done = BETS.filter(b => before.get(b) === 'Pending' && b.status !== 'Pending');
+  if (!done.length) return;
+  const real = done.filter(b => !isPrac(b)), n = s => real.filter(b => b.status === s).length, prac = done.length - real.length;
+  const parts = [['won', n('Won')], ['lost', n('Lost')], ['void', n('Void')]].filter(x => x[1]).map(([w, k]) => `${k} ${w}`);
+  note(real.length ? `${real.length} bet${real.length > 1 ? 's' : ''} settled (${parts.join(', ')}): ${fmtPL(real.reduce((t, b) => t + (b.profit || 0), 0))}${prac ? ` (and ${prac} practice)` : ''}.`
+    : `${prac} practice bet${prac > 1 ? 's' : ''} settled.`);
 }
 // a bet's status always follows its legs (as on the EPL site): Lost once any leg loses, Won once every leg has
 // won (void legs drop out: a multi pays its price divided by the void legs' own odds), Void if every leg voids
@@ -2038,50 +2127,75 @@ function settleBet(b) {
   b.settledAt = status === 'Pending' ? null : (b.settledAt || new Date().toISOString());
   return changed;
 }
+// legs the app still grades: pending, settled live (full-time check to come), or graded right at the buzzer (looked at
+// once more RECHECK_AFTER later, when the scorers have finished). A result you set yourself is never touched.
+const toGrade = l => !l.manual && (l.status === 'Pending' || l.live || l.recheck);
+const gradeNow = (l, bx) => !l.recheck || !bx.end || bx.at - bx.end >= RECHECK_AFTER;   // a re-check waits for a later box
 let GRADING = null;
 function gradeBets() {
   if (GRADING) return GRADING;
   GRADING = (async () => {
-    const open = BETS.filter(b => b.legs.some(l => l.status === 'Pending' && !l.manual));
-    if (!open.length) return false;
-    const res = await loadResults();
-    const need = new Set();
+    const before = new Map(BETS.map(b => [b, b.status]));
+    // lost overs not yet looked at for a first-half exit (graded from results.json, or before this existed): once each
+    const exitGids = () => new Set(BETS.flatMap(b => b.legs.filter(l => l.side === 'over' && l.status === 'Lost' && l.exit1h === undefined && !l.manual
+      && Date.now() - Date.parse(l.tip_iso) < 3 * 864e5).map(l => l.gid)));
+    const open = BETS.filter(b => b.legs.some(toGrade));
+    if (!open.length && !exitGids().size) return false;
     let n = 0;
-    for (const b of open) for (const l of b.legs) {
-      if (l.status !== 'Pending' || l.manual) continue;
-      const g = res && res.games && res.games[l.gid];
-      if (g) { gradeLeg(l, boxFromResults(res, g)); n++; }
-      else if (Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3) need.add(l.gid);       // should be over by now
+    if (open.length) {
+      const res = await loadResults();
+      const need = new Set();
+      for (const b of open) for (const l of b.legs) {
+        if (!toGrade(l)) continue;
+        const g = res && res.games && res.games[l.gid];
+        if (g) { gradeLeg(l, boxFromResults(res, g)); n++; }
+        else if (Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3) need.add(l.gid);       // should be over by now
+      }
+      for (const gid of need) {
+        const box = await espnBox(gid);
+        if (!box || !box.final) continue;
+        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackExit(l, box)) n++; }
+      }
     }
-    for (const gid of need) {
+    for (const gid of exitGids()) {
       const box = await espnBox(gid);
-      if (!box || !box.final) continue;
-      for (const b of open) for (const l of b.legs) if (l.gid === gid && l.status === 'Pending' && !l.manual) { gradeLeg(l, box); n++; }
+      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackExit(l, box)) n++;
     }
     let changed = n > 0;
     for (const b of BETS) if (settleBet(b)) changed = true;
+    noteSettled(before);
     if (changed) saveBets();
     return changed;
   })().finally(() => { GRADING = null; });
   return GRADING;
 }
 
-// ---- live: pending legs in games that have started get ESPN's box score each time the Bets tab is opened or
-// the app comes back to the screen (not continuously). A game ESPN calls final is graded straight away.
+// ---- live: legs in games that have started get ESPN's box score each time the Bets tab is opened or the app comes
+// back to the screen (not continuously). A leg already decided is settled then and there (earlyGrade); a game ESPN
+// calls final is graded straight away, which is also the full-time check of the legs settled live.
 let LIVE_AT = 0, LIVE_BUSY = null;
-const legStarted = l => l.status === 'Pending' && !l.manual && Date.parse(l.tip_iso) <= Date.now();
+const legStarted = l => toGrade(l) && Date.parse(l.tip_iso) <= Date.now();
 function refreshLive() {
   if (LIVE_BUSY) return LIVE_BUSY;
   LIVE_BUSY = (async () => {
     const gids = [...new Set(BETS.flatMap(b => b.legs.filter(legStarted).map(l => l.gid)))];
     if (!gids.length) return false;
     const boxes = await Promise.all(gids.map(g => espnBox(g, 30e3)));
-    let graded = 0;
+    const before = new Map(BETS.map(b => [b, b.status]));
+    let n = 0;
     gids.forEach((gid, i) => {
-      if (!boxes[i] || !boxes[i].final) return;
-      for (const b of BETS) for (const l of b.legs) if (l.gid === gid && l.status === 'Pending' && !l.manual) { gradeLeg(l, boxes[i]); graded++; }
+      const bx = boxes[i];
+      if (!bx) return;
+      for (const b of BETS) for (const l of b.legs) {
+        if (l.gid !== gid) continue;
+        if (toGrade(l)) {
+          if (bx.final) { if (gradeNow(l, bx)) { gradeLeg(l, bx); n++; } }
+          else if (bx.state === 'in' && (l.live ? unEarly(l, bx) : l.status === 'Pending' && earlyGrade(l, bx))) n++;
+        }
+        if (trackExit(l, bx)) n++;
+      }
     });
-    if (graded) { BETS.forEach(settleBet); saveBets(); }
+    if (n) { BETS.forEach(settleBet); noteSettled(before); saveBets(); }
     LIVE_AT = Date.now();
     return true;
   })().finally(() => { LIVE_BUSY = null; });
@@ -2091,7 +2205,7 @@ function rerenderBets() {                        // after new live numbers: redr
   if (!location.hash.startsWith('#/bets') || EDIT_ID || TRK.sub === 'analytics') return;
   const y = window.scrollY; renderTrk(); window.scrollTo(0, y);
 }
-const liveBox = l => { const bx = ESPN_BOX[l.gid]; return l.status === 'Pending' && bx && (bx.state === 'in' || bx.state === 'post') ? bx : null; };
+const liveBox = l => { const bx = ESPN_BOX[l.gid]; return (l.status === 'Pending' || l.live) && bx && (bx.state === 'in' || bx.state === 'post') ? bx : null; };
 const scoreTxt = bx => bx && bx.score.away && bx.score.home ? `${bx.score.away.team} ${bx.score.away.score} – ${bx.score.home.score} ${bx.score.home.team}` : '';
 // where a pending leg stands right now: its number so far, and a bar towards the line
 function liveLeg(l) {
@@ -2221,15 +2335,31 @@ const betTime = b => Math.max(...b.legs.map(l => Date.parse(l.tip_iso) || 0), 0)
 const betDay = b => { const l = b.legs.slice().sort((x, y) => Date.parse(x.tip_iso) - Date.parse(y.tip_iso))[0]; return l ? String(l.tip).split(',')[0] : 'Unknown'; };
 let EDIT_ID = null;
 function legLine(l, b) {
-  const res = l.status === 'Won' || l.status === 'Lost' ? ` · <b class="${l.status === 'Won' ? 'up' : 'down'}">${l.actual} ${l.status === 'Won' ? '✓' : '✗'}</b>`
-    : l.status === 'Void' ? ` · <b>void${l.why ? ' (' + esc(l.why) + ')' : ''}</b>` : '';
+  const res = (l.status === 'Won' || l.status === 'Lost' ? ` · <b class="${l.status === 'Won' ? 'up' : 'down'}">${l.actual} ${l.status === 'Won' ? '✓' : '✗'}</b>`
+    : l.status === 'Void' ? ` · <b>void${l.why ? ' (' + esc(l.why) + ')' : ''}</b>` : '')
+    + (l.live ? ' <span class="small">settled live · checked again at full time</span>'
+      : l.fixed ? ` <span class="small">changed at the full-time check (settled ${esc(l.fixed.was.toLowerCase())} ${esc(l.fixed.how || 'live')} on ${l.fixed.live ?? '?'})</span>` : '');
   const o = legOdds(l, b), H = l.hits;
   const hx = H ? ['l40', 'season', 'opp'].map(w => { const x = H[w]; if (!x) return ''; const e = hitEdge(x, o);
     return `${w === 'opp' ? 'vs ' + esc(l.opp) : w === 'l40' ? 'L40' : 'season'} ${x.n ? pct(x.h / x.n) : '–'}${e != null ? ` <b class="${plCls(e)}">${sgn(100 * e, 0)}%</b>` : ''}`; }).filter(Boolean).join(' · ') : '';
   return `<div class="bc-leg ${l.status.toLowerCase()}"><div><b>${esc(sideTxt(l))}</b> · <a href="#/p/${esc(l.pid)}/${esc(l.gid)}">${esc(l.name)}</a> <span class="badge pos">${esc(l.pos)}</span>${res}</div>
     <span class="small">${esc(l.team)} ${l.home ? 'vs' : '@'} ${esc(l.opp)} · ${esc(l.tip)}${l.odds ? ` · leg @ ${l.odds.toFixed(2)}${l.book ? ' ' + esc(l.book) : ''}` : ''}</span>
     <span class="small">model ${pct(l.model)}${l.edge != null ? ` · edge ${sgn(100 * l.edge, 1)}%` : ''} · proj ${fmt(l.proj)} · ${fmt(l.min, 0)} min${l.rank ? ` · opp ${ord(l.rank.rank)}/${l.rank.of} conceding` : ''}</span>
-    ${hx ? `<span class="small">hit rate → edge at ${o ? o.toFixed(2) : 'your price'}: ${hx}</span>` : ''}${closeTxt(l)}${liveLeg(l)}</div>`;
+    ${hx ? `<span class="small">hit rate → edge at ${o ? o.toFixed(2) : 'your price'}: ${hx}</span>` : ''}${closeTxt(l)}${liveLeg(l)}${exitTxt(l)}</div>`;
+}
+// an over whose player went off in the first half and hasn't been back (saved from the 4th quarter on; before that,
+// from the live box score as "not back yet")
+function exitNow(l) {
+  if (l.exit1h) return { ...l.exit1h, sure: true };
+  if (l.exit1h === false || l.side !== 'over') return null;
+  const bx = ESPN_BOX[l.gid];
+  return bx && bx.state === 'in' ? exit1h(l, bx) : null;
+}
+function exitTxt(l) {
+  const x = exitNow(l);
+  if (!x) return '';
+  return `<div class="injw"><b>⚠ Left at ${esc(x.at)}${x.min != null ? ` (${x.min} min played)` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}</b>
+    <span>${x.likely ? 'Looks like an injury' : 'Bench player, so it may just be the coach'}${x.inj ? ` · ESPN now lists him: ${esc(x.inj)}` : ''}. If your bookie refunds overs when a player is injured before half-time, ${x.sure ? 'claim it' : 'keep an eye on it'}.</span></div>`;
 }
 function legDetails(l, b) {
   const rows = [['Bet', sideTxt(l)], ['Player', `${l.name} (${l.pos}, ${l.team})`], ['Game', `${l.game} · ${l.tip}`],
@@ -2253,7 +2383,12 @@ function legDetails(l, b) {
       ['Closing line value', l.close.clv != null ? `${sgn(100 * l.close.clv, 1)}% (your ${l.close.odds.toFixed(2)} vs fair ${l.close.fairOdds.toFixed(2)})` : '–'],
       ...(l.close.open ? [['DraftKings opened at', `over ${lineTxt(l.close.open[0])} ${l.close.open[1].toFixed(2)} / under ${l.close.open[2].toFixed(2)}`]] : [])]
       : l.close ? [['Closing price', l.close.none]] : []),
-    ['Result', l.status === 'Pending' ? 'not graded yet' : l.status === 'Void' ? `void (${l.why || 'set by you'})` : `${l.actual ?? '?'} ${STAT[l.stat].short}${l.min_played != null ? ` in ${l.min_played} min` : ''} - ${l.status}${l.manual ? ' (set by you)' : ''}`],
+    ['Result', l.status === 'Pending' ? 'not graded yet' : (l.status === 'Void' ? `void (${l.why || 'set by you'})` : `${l.actual ?? '?'} ${STAT[l.stat].short}${l.min_played != null ? ` in ${l.min_played} min` : ''} - ${l.status}${l.manual ? ' (set by you)' : ''}`)
+      + (l.live ? ` (settled live ${whenFull(l.early)}; checked again at full time)` : l.early ? ` (settled live ${whenFull(l.early)}${l.fixed ? '' : ', confirmed at full time'})` : '')
+      + (l.fixed ? ` - changed at the full-time check: settled ${l.fixed.was.toLowerCase()} ${l.fixed.how || 'live'} on ${l.fixed.live ?? '?'}` : '')
+      + (l.recheck ? ' - one more look at the box score 30 min after the buzzer' : '')],
+    ...(l.side === 'over' ? [['First-half exit', l.exit1h ? `left at ${l.exit1h.at} after ${l.exit1h.min} min and didn't come back${l.exit1h.likely ? ' (looks like an injury)' : ' (bench player)'}${l.exit1h.inj ? ` · ESPN: ${l.exit1h.inj}` : ''}`
+      : l.exit1h === false ? 'no (checked at full time)' : 'not checked yet']] : []),
     ['Added to slip', l.addedAt ? whenFull(l.addedAt) : '–']];
   return `<dl class="kvt">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
 }
@@ -2278,7 +2413,7 @@ function betCard(b) {
   }
   const pl = plOf(b);
   return `<article class="betcard${isPrac(b) ? ' prac' : ''}" data-bet="${esc(b.id)}">
-    <div class="bc-top"><span class="st ${b.status.toLowerCase()}">${esc(b.status)}</span>${b.legs.some(l => { const x = liveBox(l); return x && x.state === 'in'; }) ? '<span class="st live">Live</span>' : ''}${isPrac(b) ? '<span class="st prac">Practice</span>' : ''}<span class="small">${b.legs.length > 1 ? b.legs.length + '-leg multi · ' : ''}${esc(b.platform)} · placed ${esc(whenFull(b.placedAt))}</span>
+    <div class="bc-top"><span class="st ${b.status.toLowerCase()}">${esc(b.status)}</span>${b.legs.some(l => { const x = liveBox(l); return x && x.state === 'in'; }) ? '<span class="st live">Live</span>' : ''}${isPrac(b) ? '<span class="st prac">Practice</span>' : ''}${b.legs.some(exitNow) ? '<span class="st inj">1st-half injury?</span>' : ''}<span class="small">${b.legs.length > 1 ? b.legs.length + '-leg multi · ' : ''}${esc(b.platform)} · placed ${esc(whenFull(b.placedAt))}</span>
       <b class="plv ${plCls(pl)}">${b.status === 'Pending' ? '' : fmtPL(pl)}</b></div>
     ${b.legs.map(l => legLine(l, b)).join('')}
     <div class="bc-nums"><span>Odds <b>${b.oddsTaken.toFixed(2)}</b></span><span>Stake <b>${fmtMoney(b.stake)}</b></span>
@@ -2307,9 +2442,10 @@ function gameHead(bets) {
     : `<span class="small">${esc(l.tip)}</span>`}<span class="small">${n}</span></div>`;
 }
 function betListHTML(list) {
-  const pend = list.filter(b => b.status === 'Pending')
+  const live = b => b.status === 'Pending' || b.legs.some(l => l.live);     // settled live: stays with its game until the end
+  const pend = list.filter(live)
     .sort((a, b) => firstTip(a) - firstTip(b) || gameKey(a).localeCompare(gameKey(b)) || String(a.legs[0].name).localeCompare(String(b.legs[0].name)));
-  const done = list.filter(b => b.status !== 'Pending');
+  const done = list.filter(b => !live(b));
   let html = '';
   for (let i = 0; i < pend.length;) {
     const k = gameKey(pend[i]), grp = [];
@@ -2347,13 +2483,11 @@ function renderBetsTab(el) {
   if ($('#tkind')) $('#tkind').onchange = e => { TRK.kind = e.target.value; saveTrk(); renderTrk(); };
   $('#tprac').onchange = e => { setPractice(e.target.checked); renderTrk(); };
   $('#tgrade').onclick = async () => {
-    $('#tgrade').disabled = true; RESULTS_AT = 0; Object.keys(ESPN_BOX).forEach(k => { if (!ESPN_BOX[k].final) delete ESPN_BOX[k]; });
-    const before = BETS.filter(b => b.status === 'Pending').length;
+    $('#tgrade').disabled = true; RESULTS_AT = 0; Object.keys(ESPN_BOX).forEach(k => { const c = ESPN_BOX[k]; if (!c.final || c.at - c.end < RECHECK_AFTER) delete ESPN_BOX[k]; });
     CLOSE_AT = 0; await refreshCloses();
     const live = await refreshLive(), ch = await gradeBets();
     const y = window.scrollY; renderTrk(); window.scrollTo(0, y);
-    const settled = before - BETS.filter(b => b.status === 'Pending').length;
-    toast(settled > 0 ? `${settled} bet${settled > 1 ? 's' : ''} settled.` : live ? 'Live numbers updated.' : ch ? 'Results updated.' : 'No games under way and no new results yet.');
+    flushNotes(NOTES.length ? '' : live ? 'Live numbers updated.' : ch ? 'Results updated.' : 'No games under way and no new results yet.');
   };
   $$('[data-hide]', el).forEach(b => b.onclick = () => { TRK.hide[b.dataset.hide] = !TRK.hide[b.dataset.hide]; saveTrk(); renderTrk(); });
   $$('.betcard', el).forEach(card => {
@@ -2387,8 +2521,9 @@ function renderBetsTab(el) {
         const st = card.querySelector(`[data-est="${i}"]`).value;
         const moved = side !== l.side || (isFinite(line) && line !== l.line);
         if (moved) { l.side = side; if (isFinite(line)) l.line = line; l.id = [l.gid, l.pid, l.stat, l.side, l.line].join('|'); delete l.hits; }
-        if (st !== l.status) { l.status = st; l.manual = st !== 'Pending'; if (st !== 'Won' && st !== 'Lost') l.actual = st === 'Pending' ? null : l.actual; if (st === 'Void') l.why = 'set by you'; }
-        else if (moved && !l.manual) { l.status = 'Pending'; l.actual = null; }      // re-grade at the new line
+        if (st !== l.status) { l.status = st; l.manual = st !== 'Pending'; if (st !== 'Won' && st !== 'Lost') l.actual = st === 'Pending' ? null : l.actual; if (st === 'Void') l.why = 'set by you'; delete l.live; delete l.recheck; }
+        else if (moved && !l.manual) { l.status = 'Pending'; l.actual = null; delete l.live; delete l.recheck; delete l.early; delete l.fixed; }      // re-grade at the new line
+        if (moved) delete l.exit1h;
       });
       b.legs.forEach(l => recalcClose(l, b));          // CLV again at the new price / line, from the saved closing prices
       settleBet(b); saveBets(); EDIT_ID = null; renderTrk();
@@ -2571,7 +2706,8 @@ function legsCSV() {
     'bookie', 'leg_status', 'bet_status', 'actual', 'min_played', 'bet_profit', 'model', 'push', 'edge_leg', 'edge_bet', 'proj', 'season_avg', 'proj_min', 'avg_min', 'l10_min', 'starter_rate',
     'injury', 'play_prob', 'matchup', 'rank_season', 'rank_l10', 'rank_effect', 'home_margin', 'total', 'blowout20', 'rest', 'b2b',
     ...HIT_WIN.flatMap(([w]) => [w + '_hits', w + '_games', w + '_push', w + '_avg', w + '_edge']), 'note', 'practice',
-    'close_book', 'close_line', 'close_over', 'close_under', 'close_vig', 'close_fair_prob', 'close_fair_odds', 'clv', 'open_line', 'open_over', 'open_under'];
+    'close_book', 'close_line', 'close_over', 'close_under', 'close_vig', 'close_fair_prob', 'close_fair_odds', 'clv', 'open_line', 'open_over', 'open_under',
+    'settled_live', 'changed_at_fulltime', 'left_1h', 'left_1h_likely'];
   const q = v => v == null ? '' : /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
   const rows = [];
   for (const b of BETS) for (const l of b.legs) {
@@ -2580,7 +2716,8 @@ function legsCSV() {
       b.platform, l.status, b.status, l.actual, l.min_played, b.profit, l.model, l.push, l.edge, b.edge, l.proj, l.avg, l.min, l.avg_min, l.l10_min, l.start,
       l.inj, l.p, l.matchup, r.season ?? (l.rank && l.rank.basis === 'season' ? l.rank.rank : null), r.l10, r.effect, l.margin, l.total, l.blowout, l.rest, l.b2b == null ? null : l.b2b ? 1 : 0,
       ...HIT_WIN.flatMap(([w]) => { const x = l.hits && l.hits[w], e = hitEdge(x, o); return x ? [x.h, x.n, x.p, x.avg, e == null ? null : +e.toFixed(4)] : [null, null, null, null, null]; }), b.note, isPrac(b) ? 1 : 0,
-      ...(() => { const c = l.close && !l.close.none ? l.close : null; return c ? [c.src, c.line, c.over, c.under, c.vig, c.fair, c.fairOdds, c.clv, ...(c.open || [null, null, null])] : Array(11).fill(null); })()].map(q).join(','));
+      ...(() => { const c = l.close && !l.close.none ? l.close : null; return c ? [c.src, c.line, c.over, c.under, c.vig, c.fair, c.fairOdds, c.clv, ...(c.open || [null, null, null])] : Array(11).fill(null); })(),
+      l.early ? 1 : 0, l.fixed ? l.fixed.was + ' -> ' + l.status : null, l.exit1h ? l.exit1h.at : l.exit1h === false ? 0 : null, l.exit1h ? (l.exit1h.likely ? 1 : 0) : null].map(q).join(','));
   }
   return cols.join(',') + '\n' + rows.join('\n');
 }
@@ -2750,7 +2887,7 @@ function showBets() {
     <section class="panel"><h2>Bet tracker</h2>
       <div class="bar" style="margin-bottom:12px">${seg('trkSub', [['bets', 'Bets'], ['analytics', 'Analytics']], TRK.sub === 'analytics' ? 'analytics' : 'bets')}</div>
       <div id="trk"></div>
-      <p class="note">Bets grade themselves: from ESPN's box score a couple of hours after tip-off once the game is final, or from the box scores the model publishes each run. A player who doesn't take the court is void (stake back), and so is a whole-number line hit exactly.</p></section>
+      <p class="note">Bets grade themselves from ESPN's box score (or the box scores the model publishes each run). A leg settles as soon as it's decided - an over once it's past the line, an under once it goes over - and is checked again with the full-time box score (and once more 30 minutes after the buzzer) in case the scorers change a rebound or assist. A player who doesn't take the court is void (stake back), and so is a whole-number line hit exactly. An over whose player leaves in the first half and doesn't come back is flagged "1st-half injury?" for bookie injury refunds.</p></section>
     <section class="panel"><h2>Backup</h2><p class="note" style="margin:0 0 8px">Your bets are kept on this device, and in your account too once you sign in above. A copied backup is still a good idea now and then (Notes, email to yourself); restoring adds any bets you don't already have.</p>
       <div class="bar"><button class="btn sm ghost" type="button" id="bkcopy">Copy backup</button><button class="btn sm ghost" type="button" id="bkfile">Download file</button><button class="btn sm ghost" type="button" id="bkopen">Restore…</button></div>
       <div id="bkrest" hidden style="margin-top:8px"><textarea class="einp" id="bktext" rows="4" style="width:100%" placeholder="Paste a backup here"></textarea><div class="bar" style="margin-top:6px"><button class="btn sm" type="button" id="bkgo">Restore</button><span class="small" id="bkmsg"></span></div></div></section>`;
@@ -2776,8 +2913,9 @@ function showBets() {
   renderSyncBox();
   if (SB_USER) syncNow();
   else if (!SB && hasSession()) initSync();
-  gradeBets().then(ch => { if (ch && location.hash.startsWith('#/bets')) renderTrk(); });
-  refreshLive().then(ok => { if (ok) rerenderBets(); });       // live numbers for games under way
+  const graded = gradeBets().then(ch => { if (ch && location.hash.startsWith('#/bets')) renderTrk(); });
+  const lived = refreshLive().then(ok => { if (ok) rerenderBets(); });       // live numbers for games under way
+  Promise.all([graded, lived]).then(() => { if (location.hash.startsWith('#/bets')) flushNotes(); });   // bets settled, results changed, injuries
   refreshCloses().then(ok => { if (ok) rerenderBets(); });     // closing prices for bets whose games have tipped off
   askClosing();                                                 // and make sure the cloud is there to take them
 }
@@ -3037,7 +3175,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && SB_USER && Date.now() - LAST_VIS_SYNC > 30e3) { LAST_VIS_SYNC = Date.now(); syncNow(); }
   if (document.visibilityState === 'visible') refreshStates().then(ch => { if (ch) rerenderProps(); });
   if (document.visibilityState === 'visible' && location.hash.startsWith('#/bets') && Date.now() - LIVE_AT > 20e3)
-    Promise.all([refreshLive(), refreshCloses()]).then(([a, c]) => { if (a || c) rerenderBets(); });   // back in the app: fresh numbers
+    Promise.all([refreshLive(), refreshCloses()]).then(([a, c]) => { if (a || c) rerenderBets(); flushNotes(); });   // back in the app: fresh numbers
 });
 
 // ------------------------------------------------------------------------------------------------
