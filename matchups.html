@@ -269,6 +269,11 @@ body { padding-bottom: 72px; }
 .st.inj { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
 .injw { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; padding: 6px 9px; border-radius: 8px; border-left: 3px solid var(--warn); background: var(--warn-soft); font-size: 12.5px; }
 .injw b { color: var(--warn); }
+.onc { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; color: var(--muted); background: var(--surface-2); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.onc::before { content: ''; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid currentColor; box-sizing: border-box; }
+.onc.on { color: var(--good); background: var(--good-soft); border-color: transparent; }
+.onc.on::before { background: currentColor; }
+.jn { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--muted); }
 .betcard.prac { border-style: dashed; border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
 .pracsw { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: 14px; font-weight: 700; cursor: pointer; }
 .pracsw input { width: 18px; height: 18px; margin: 0; accent-color: var(--warn); }
@@ -1997,10 +2002,11 @@ async function espnBox(gid, maxAge = 3 * 60e3) {
     const st = (comp.status || {}).type || {}, score = {};
     for (const t of comp.competitors || []) score[t.homeAway] = { team: (t.team || {}).abbreviation || '', score: t.score ?? '' };
     const out = { at: Date.now(), final: !!st.completed, state: st.state || '', detail: st.shortDetail || st.detail || '',
-      period: +((comp.status || {}).period || 0), score, p: {}, last: {}, inj: {} };
+      period: +((comp.status || {}).period || 0), score, p: {}, inj: {}, num: {}, rot: {}, now: 0 };
     for (const t of ((d.boxscore || {}).players || [])) for (const s of (t.statistics || []).slice(0, 1)) {
       const K = s.keys || [];
       for (const a of s.athletes || []) {
+        if (a.athlete && a.athlete.jersey != null && a.athlete.jersey !== '') out.num[String(a.athlete.id)] = String(a.athlete.jersey);
         if (a.didNotPlay || !a.stats || !a.stats.length || !a.athlete) continue;
         const n = k => { const i = K.indexOf(k); return i < 0 ? 0 : parseInt(String(a.stats[i]).split('-')[0], 10) || 0; };
         out.p[String(a.athlete.id)] = { min: n('minutes'), pts: n('points'), reb: n('rebounds'), ast: n('assists'),
@@ -2008,17 +2014,20 @@ async function espnBox(gid, maxAge = 3 * 60e3) {
           st: a.starter ? 1 : 0, ej: a.ejected ? 1 : 0 };
       }
     }
-    // each player's last play of the game so far (shot, rebound, foul, being subbed off...): [quarter, clock]
-    for (const pl of d.plays || []) {
-      const q = +((pl.period || {}).number || 0), clk = (pl.clock || {}).displayValue || '';
-      for (const x of pl.participants || []) if (x.athlete && x.athlete.id) out.last[String(x.athlete.id)] = [q, clk];
-    }
+    const plays = d.plays || [], lastPl = plays[plays.length - 1] || {};
+    // the game clock now, in seconds from tip-off; who's on court and since when
+    out.now = out.final ? gsec(+((lastPl.period || {}).number || 4), '0') : gsec(out.period || 1, (comp.status || {}).displayClock);
+    out.rot = rotations(d, out.state === 'in', out.now);
     // when the game ended: the last play's wall clock (else when this app first saw it final)
-    if (out.final) out.end = Date.parse(((d.plays || []).slice(-1)[0] || {}).wallclock || '') || (c && c.final && c.end) || out.at;
-    // ESPN's injury list as it stands now (a status updated after tip-off is about this game)
+    if (out.final) out.end = Date.parse(lastPl.wallclock || '') || (c && c.final && c.end) || out.at;
+    // ESPN's injury list as it stands now. A status put up after the first play and before the end is about this game:
+    // pos = where the game was at that moment, [quarter, clock]
+    const pw = plays.map(pl => [Date.parse(pl.wallclock || '') || 0, +((pl.period || {}).number || 0), (pl.clock || {}).displayValue || '']).filter(x => x[0]);
     for (const t of d.injuries || []) for (const x of t.injuries || []) if (x.athlete && x.athlete.id) {
-      const dt = x.details || {};
-      out.inj[String(x.athlete.id)] = { st: x.status || '', what: [dt.type, dt.detail].filter(w => w && w !== 'Not Specified').join(' '), at: Date.parse(x.date || '') || 0 };
+      const dt = x.details || {}, at = Date.parse(x.date || '') || 0;
+      let pos = null;
+      if (pw.length && at >= pw[0][0] && at <= pw[pw.length - 1][0] + 15 * 60e3) { for (const w of pw) { if (w[0] > at) break; pos = [w[1], w[2]]; } }
+      out.inj[String(x.athlete.id)] = { st: x.status || '', what: [dt.type, dt.detail].filter(w => w && w !== 'Not Specified').join(' '), at, pos };
     }
     return (ESPN_BOX[gid] = out);
   } catch (e) { return null; }
@@ -2065,29 +2074,129 @@ function unEarly(l, box) {
   return true;
 }
 
-// ---- first-half injuries on overs (user asked 1 Dec 2026: bookies refund an over when the player is injured before
-// half-time and takes no further part). ESPN never says "injured" in a game, so it's read from the play-by-play: the
-// player's last play (shot, rebound, foul, being subbed off...) came in the 1st or 2nd quarter, and the game is past
-// half-time. Before the 4th quarter it's only "not back yet"; from the 4th (or at full time) it's saved on the leg as
-// l.exit1h = { at: 'Q2 1:28', min, likely, inj } (false = checked at full time, nothing). In Nov 2026 games every
-// starter who did this was hurt (Jaylen Brown, Edey, Avdija, Caleb Martin...); bench players often just weren't used
-// again, so 'likely' = a starter tonight, a 20+ minute player, or on ESPN's injury list with an update after tip-off.
-function exit1h(l, bx) {
-  if (!bx || !bx.last || l.side !== 'over' || l.status === 'Won' || l.status === 'Void') return null;
-  const row = bx.p[l.pid], last = bx.last[l.pid];
-  if (!row || !last || last[0] > 2 || row.ej || !(bx.state === 'post' || bx.period >= 3)) return null;
-  const tip = Date.parse(l.tip_iso) || 0, j = bx.inj && bx.inj[l.pid];
-  const inj = j && j.at > tip && j.at < tip + 12 * 3600e3 ? j.st + (j.what ? ' (' + j.what + ')' : '') : '';
-  return { at: `Q${last[0]} ${last[1]}`, min: row.min, sure: bx.state === 'post' || bx.period >= 4,
-    likely: !!(row.st || inj || Math.max(l.avg_min || 0, l.min || 0) >= 20), inj };
+// ---- on court or on the bench (user asked 2 Dec 2026), and since when. ESPN's live box score marks the five on court
+// for each team ('active'); the play-by-play's substitutions ("X enters the game for Y") give since when. A lineup change
+// between quarters isn't always logged, so each quarter's first five are the players whose first play in it wasn't
+// coming on (topped up with whoever ended the last quarter on court). Half-time ends every stint. Checked against
+// ESPN's own flags in two live games on 2 Dec: all 40 players right. Times are game clock.
+const PLEN = q => q <= 4 ? 720 : 300, PSTART = q => q <= 4 ? (q - 1) * 720 : 2880 + (q - 5) * 300;
+const clkS = c => { c = String(c ?? '0'); const i = c.indexOf(':'); return i < 0 ? parseFloat(c) || 0 : (parseInt(c, 10) || 0) * 60 + (parseFloat(c.slice(i + 1)) || 0); };
+const gsec = (q, c) => PSTART(q) + PLEN(q) - clkS(c);
+const qLbl = q => q <= 4 ? 'Q' + q : q === 5 ? 'OT' : 'OT' + (q - 4);
+const mss = sec => { sec = Math.max(0, Math.floor(sec)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; };
+const posTxt = (q, c) => { const x = clkS(c); return x >= PLEN(q) ? `start of ${qLbl(q)}` : x <= 0 ? `end of ${qLbl(q)}` : `${qLbl(q)} ${mss(x)}`; };
+// { pid: { on: 1|0, t: game seconds at the last change (null = unknown), at: 'Q3 8:40', ev: [[in 1|out 0, sec, q, clock, wall ms]] } }
+function rotations(d, live, now) {
+  const team = {}, starters = [], active = new Set();
+  for (const t of (d.boxscore || {}).players || []) for (const s of (t.statistics || []).slice(0, 1)) for (const a of s.athletes || []) {
+    if (!a.athlete) continue;
+    const id = String(a.athlete.id); team[id] = String((t.team || {}).id || '');
+    if (a.starter) starters.push(id);
+    if (a.active) active.add(id);
+  }
+  const teams = [...new Set(Object.values(team))], byQ = new Map();
+  for (const pl of d.plays || []) { const q = +((pl.period || {}).number || 0); if (!q) continue; if (!byQ.has(q)) byQ.set(q, []); byQ.get(q).push(pl); }
+  const on = new Set(), R = {};
+  const add = (id, x) => (R[id] || (R[id] = [])).push(x);
+  const goIn = (id, g, q, c, w) => { if (!on.has(id)) { on.add(id); add(id, [1, g, q, c, w]); } };
+  const goOut = (id, g, q, c, w) => { if (on.has(id)) { on.delete(id); add(id, [0, g, q, c, w]); } };
+  const isSub = pl => String((pl.type || {}).id) === '584';
+  const ids = pl => (pl.participants || []).map(x => x.athlete && x.athlete.id != null ? String(x.athlete.id) : '').filter(Boolean);
+  const wall = pl => Date.parse((pl || {}).wallclock || '') || 0;
+  starters.forEach(id => goIn(id, 0, 1, '12:00', 0));
+  let prev = null;
+  for (const q of [...byQ.keys()].sort((a, b) => a - b)) {
+    const ps = byQ.get(q), g0 = PSTART(q);
+    if (q > 1) {
+      const first = new Map();                    // each player's first play this quarter: came on, or already there
+      for (const pl of ps) if (String((pl.type || {}).id) !== '35') ids(pl).forEach((id, k) => { if (!first.has(id)) first.set(id, isSub(pl) && k === 0 ? 'in' : 'on'); });
+      const five = new Set([...first].filter(x => x[1] === 'on').map(x => x[0]));
+      for (const t of teams) {
+        let n = [...five].filter(id => team[id] === t).length;
+        for (const id of on) if (n < 5 && team[id] === t && !first.has(id)) { five.add(id); n++; }
+      }
+      for (const id of [...on]) if (!five.has(id) || q === 3) goOut(id, g0, q - 1, '0', wall(prev));
+      for (const id of five) goIn(id, g0, q, String(PLEN(q) / 60) + ':00', wall(ps[0]));
+    }
+    for (const pl of ps) if (isSub(pl)) {
+      const [a, b] = ids(pl);
+      if (!a || !b) continue;
+      const c = (pl.clock || {}).displayValue || '0', g = gsec(q, c);
+      goOut(b, g, q, c, wall(pl)); goIn(a, g, q, c, wall(pl));
+    }
+    prev = ps[ps.length - 1];
+  }
+  const useActive = live && active.size >= 10, rot = {};
+  for (const id of new Set([...Object.keys(R), ...(useActive ? active : [])])) {
+    const ev = R[id] || [], e = ev[ev.length - 1], isOn = useActive ? active.has(id) : on.has(id);
+    const sync = !!e && e[0] === (isOn ? 1 : 0);             // ESPN's flag and the play-by-play agree (else: a change just now)
+    rot[id] = { on: isOn ? 1 : 0, t: sync ? e[1] : live ? now : null, at: sync ? posTxt(e[2], e[3]) : '', ev };
+  }
+  return rot;
 }
-function trackExit(l, bx) {                      // keeps l.exit1h up to date from a box score; true if it changed
-  if (!bx || !bx.last || l.side !== 'over' || l.manual) return false;
-  const x = exit1h(l, bx), old = l.exit1h;
-  const nv = x && x.sure ? { at: x.at, min: x.min, likely: x.likely, inj: x.inj } : bx.final || (!x && old) ? false : old;
-  if (canon(nv) === canon(old)) return false;
-  if (nv && !old) note(`Injury watch: ${l.name} left at ${nv.at} and hasn't come back${nv.likely ? ' - looks like an injury' : ''}. Your ${sideTxt(l)} may get an injury refund - check your bookie.`);
-  if (nv === undefined) delete l.exit1h; else l.exit1h = nv;
+
+// ---- injuries (user asked 2 Dec 2026: flag every injured player on a bet, over or under, and say whether it was
+// before half-time - bookies refund an over when the player is hurt before half-time and takes no further part).
+// What counts, tested on Nov 2026 games:
+//  - ESPN putting the player on its injury list during the game (e.g. Josh Green, 1 Dec: off at Q1 9:00, listed Out
+//    with an ankle 43 minutes after tip). The exit before the listing is where it happened.
+//  - leaving in the first half and not coming back: 5 of 9 rotation players who did that missed their next game, and
+//    every starter among them was hurt (Jaylen Brown, Edey, Avdija, Caleb Martin...). Before the 4th quarter it's
+//    "not back yet" (starters only); bench players are often just not used again, so 'likely' = a starter tonight, a
+//    20+ minute player, or on ESPN's list after tip-off.
+//  - NOT leaving in the second half and not coming back: 143 times in Nov, nearly always a blowout or the coach (22 of
+//    them missed the next game), so after half-time only ESPN's word counts. The bench timer shows a long rest anyway.
+//  - ejections.
+// Saved on the leg as l.hurt = { src: 'espn'|'exit'|'ej', at: 'Q1 9:00', q, st?, back?, min?, likely?, inj? } once
+// certain (ESPN / ejection at once, a first-half exit from the 4th quarter on); false = checked at full time, nothing.
+// Bets from before 2 Dec may have the older l.exit1h (overs only), read the same way.
+const halfTxt = x => x.q <= 2 ? 'before half-time' : 'after half-time';
+const hurtSaved = l => l.hurt !== undefined ? l.hurt : l.exit1h ? { src: 'exit', at: l.exit1h.at, q: +((/Q(\d)/.exec(l.exit1h.at) || [0, 2])[1]),
+  min: l.exit1h.min, likely: l.exit1h.likely, inj: l.exit1h.inj } : l.exit1h;
+function hurtOf(l, bx) {
+  const row = bx && bx.p && bx.p[l.pid];
+  if (!row || !bx.rot) return null;
+  const r = bx.rot[l.pid] || { on: 0, ev: [] }, ev = r.ev, outs = ev.filter(e => !e[0]), last = outs[outs.length - 1];
+  const tip = Date.parse(l.tip_iso) || 0, j = bx.inj && bx.inj[l.pid];
+  const ok = !!(j && j.at > tip && j.at < tip + 12 * 3600e3 && !/^rest\b/i.test(j.what || ''));
+  const txt = ok ? j.st + (j.what ? ' (' + j.what + ')' : '') : '';
+  if (row.ej) return last ? { src: 'ej', at: posTxt(last[2], last[3]), q: last[2], sure: true } : null;
+  if (ok && j.pos) {                                // listed during the game: where was the player then?
+    const prior = ev.filter(e => !e[4] || e[4] <= j.at).pop(), off = prior && !prior[0] ? prior : null;
+    const back = ev.find(e => e[0] && e[4] > j.at);
+    return { src: 'espn', st: txt, at: off ? posTxt(off[2], off[3]) : posTxt(j.pos[0], j.pos[1]), q: off ? off[2] : j.pos[0],
+      back: back ? posTxt(back[2], back[3]) : '', sure: true };
+  }
+  if (!r.on && last && last[2] <= 2 && (bx.state === 'post' || bx.period >= 3)) {
+    const sure = bx.state === 'post' || bx.period >= 4;
+    if (!sure && !row.st) return null;
+    return { src: 'exit', at: posTxt(last[2], last[3]), q: last[2], min: row.min, sure,
+      likely: !!(row.st || ok || Math.max(l.avg_min || 0, l.min || 0) >= 20), inj: txt };
+  }
+  return null;
+}
+const refundTip = (l, x) => l.side === 'over' && x.q <= 2 && !x.back && x.src !== 'ej' && l.status !== 'Won' ? ' Your over may get an injury refund - check your bookie.' : '';
+function hurtNote(l, x) {
+  const who = `${l.name} (your ${sideTxt(l)})`;
+  if (x.src === 'ej') return `${who} was ejected at ${x.at}, ${halfTxt(x)}.`;
+  if (x.src === 'espn') return `Injury: ${who} - ESPN lists ${x.st}. Went off at ${x.at}, ${halfTxt(x)}.${x.back ? ` Came back on at ${x.back}.` : refundTip(l, x)}`;
+  return `Injury watch: ${who} left at ${x.at}, before half-time, and hasn't come back${x.likely ? ' - looks like an injury' : ''}.${refundTip(l, x)}`;
+}
+function trackHurt(l, bx) {                       // keeps l.hurt up to date from a box score; true if it changed
+  if (!bx || !bx.rot) return false;
+  const x = hurtOf(l, bx), old = hurtSaved(l);
+  let nv = old;
+  if (x && x.sure) {
+    nv = { src: x.src, at: x.at, q: x.q };
+    if (x.st) nv.st = x.st;
+    if (x.back) nv.back = x.back;
+    if (x.src === 'exit') Object.assign(nv, { min: x.min, likely: x.likely, inj: x.inj });
+  } else if (bx.final || (!x && old)) nv = false;
+  if (canon(nv) === canon(old) && l.exit1h === undefined) return false;
+  if (nv && (!old || old.src !== nv.src)) note(hurtNote(l, nv));
+  else if (nv && nv.back && !(old && old.back)) note(`${l.name} came back on at ${nv.back}.`);
+  delete l.exit1h;
+  if (nv === undefined) delete l.hurt; else l.hurt = nv;
   return true;
 }
 // what the app has to tell you after a check (settled bets, changed results, injuries): one toast, from the Bets tab
@@ -2136,9 +2245,9 @@ function gradeBets() {
   if (GRADING) return GRADING;
   GRADING = (async () => {
     const before = new Map(BETS.map(b => [b, b.status]));
-    // lost overs not yet looked at for a first-half exit (graded from results.json, or before this existed): once each
-    const exitGids = () => new Set(BETS.flatMap(b => b.legs.filter(l => l.side === 'over' && l.status === 'Lost' && l.exit1h === undefined && !l.manual
-      && Date.now() - Date.parse(l.tip_iso) < 3 * 864e5).map(l => l.gid)));
+    // settled legs not yet looked at for an in-game injury (graded from results.json, or before this existed): once each
+    const exitGids = () => new Set(BETS.flatMap(b => b.legs.filter(l => l.status !== 'Pending' && hurtSaved(l) === undefined
+      && Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3 && Date.now() - Date.parse(l.tip_iso) < 3 * 864e5).map(l => l.gid)));
     const open = BETS.filter(b => b.legs.some(toGrade));
     if (!open.length && !exitGids().size) return false;
     let n = 0;
@@ -2154,12 +2263,12 @@ function gradeBets() {
       for (const gid of need) {
         const box = await espnBox(gid);
         if (!box || !box.final) continue;
-        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackExit(l, box)) n++; }
+        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackHurt(l, box)) n++; }
       }
     }
     for (const gid of exitGids()) {
       const box = await espnBox(gid);
-      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackExit(l, box)) n++;
+      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackHurt(l, box)) n++;
     }
     let changed = n > 0;
     for (const b of BETS) if (settleBet(b)) changed = true;
@@ -2192,7 +2301,7 @@ function refreshLive() {
           if (bx.final) { if (gradeNow(l, bx)) { gradeLeg(l, bx); n++; } }
           else if (bx.state === 'in' && (l.live ? unEarly(l, bx) : l.status === 'Pending' && earlyGrade(l, bx))) n++;
         }
-        if (trackExit(l, bx)) n++;
+        if (trackHurt(l, bx)) n++;
       }
     });
     if (n) { BETS.forEach(settleBet); noteSettled(before); saveBets(); }
@@ -2219,10 +2328,39 @@ function liveLeg(l) {
   const cls = past ? (over ? 'up' : 'down') : '';
   const sc = Math.max(l.line, v, 0.5);                  // bar: 0 .. the line (or his number once past it); tick = the line
   return `<div class="lv"><span class="lvtag${bx.state === 'post' ? ' fin' : ''}">${bx.state === 'post' ? 'Final' : 'Live'}</span><b class="${cls}">${v} ${esc(STAT[l.stat].short)}</b>
-    <span class="small">${row.min} min · <span class="${cls}">${word}</span></span>
+    <span class="small">${row.min} min · <span class="${cls}">${word}</span></span>${rotTxt(l, bx)}
     <span class="lvbar ${over ? 'ov' : 'un'}${past ? ' past' : ''}" aria-hidden="true"><i style="width:${(v ? Math.max(3, 100 * v / sc) : 0).toFixed(0)}%"></i><s style="left:${(100 * l.line / sc).toFixed(0)}%"></s></span></div>`;
 }
 const fmtN = n => Number.isInteger(n) ? String(n) : n.toFixed(1);
+// on court or on the bench right now, and how long since the last substitution (game clock)
+function rotTxt(l, bx) {
+  const r = bx.state === 'in' && bx.rot && bx.rot[l.pid];
+  if (!r) return '';
+  const t = r.t == null ? '' : ' ' + mss(bx.now - r.t);
+  return `<span class="onc${r.on ? ' on' : ''}" title="game clock since the last substitution">${r.on ? 'On court' : 'Bench'}${t}</span><span class="small">${r.at ? 'since ' + esc(r.at) : r.on ? 'just came on' : 'just went off'}</span>`;
+}
+// jersey numbers (user asked 2 Dec 2026): ESPN's team rosters, kept on the phone and refreshed once a day for teams
+// with bets still to play (or within the hour for a player not on the roster yet); a live box score has them too
+const ESPN_TEAM = { UTA: 'utah', NOP: 'no' };
+let JERSEY = loadLS('lineboard:jersey', { t: {}, p: {} });
+async function loadJerseys() {
+  const now = Date.now(), legs = BETS.flatMap(b => b.status === 'Pending' || b.legs.some(l => l.live) ? b.legs : []);
+  const stale = l => now - (JERSEY.t[l.team] || 0) > (JERSEY.p[l.pid] == null ? 3600e3 : 864e5);
+  const teams = [...new Set(legs.filter(l => l.team && stale(l)).map(l => l.team))];
+  if (!teams.length) return false;
+  let n = 0;
+  await Promise.all(teams.map(async t => {
+    try {
+      const r = await fetch(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/${ESPN_TEAM[t] || t.toLowerCase()}/roster`, { cache: 'no-store' });
+      if (!r.ok) return;
+      for (const a of (await r.json()).athletes || []) if (a.id != null && a.jersey != null && a.jersey !== '' && JERSEY.p[a.id] !== String(a.jersey)) { JERSEY.p[String(a.id)] = String(a.jersey); n++; }
+      JERSEY.t[t] = now;
+    } catch (e) {}
+  }));
+  saveLS('lineboard:jersey', JERSEY);
+  return n > 0;
+}
+const numOf = l => { const bx = ESPN_BOX[l.gid]; return (bx && bx.num && bx.num[l.pid]) || JERSEY.p[l.pid] || ''; };
 
 // ---- closing line value (user asked 23 Nov 2026) -----------------------------------------------------------
 // DraftKings' prop prices a few minutes before tip-off (free, via ESPN's odds API), saved by a GitHub Actions job to
@@ -2342,27 +2480,44 @@ function legLine(l, b) {
   const o = legOdds(l, b), H = l.hits;
   const hx = H ? ['l40', 'season', 'opp'].map(w => { const x = H[w]; if (!x) return ''; const e = hitEdge(x, o);
     return `${w === 'opp' ? 'vs ' + esc(l.opp) : w === 'l40' ? 'L40' : 'season'} ${x.n ? pct(x.h / x.n) : '–'}${e != null ? ` <b class="${plCls(e)}">${sgn(100 * e, 0)}%</b>` : ''}`; }).filter(Boolean).join(' · ') : '';
-  return `<div class="bc-leg ${l.status.toLowerCase()}"><div><b>${esc(sideTxt(l))}</b> · <a href="#/p/${esc(l.pid)}/${esc(l.gid)}">${esc(l.name)}</a> <span class="badge pos">${esc(l.pos)}</span>${res}</div>
+  return `<div class="bc-leg ${l.status.toLowerCase()}"><div><b>${esc(sideTxt(l))}</b> · <a href="#/p/${esc(l.pid)}/${esc(l.gid)}">${esc(l.name)}</a>${numOf(l) ? ` <span class="jn">#${esc(numOf(l))}</span>` : ''} <span class="badge pos">${esc(l.pos)}</span>${res}</div>
     <span class="small">${esc(l.team)} ${l.home ? 'vs' : '@'} ${esc(l.opp)} · ${esc(l.tip)}${l.odds ? ` · leg @ ${l.odds.toFixed(2)}${l.book ? ' ' + esc(l.book) : ''}` : ''}</span>
     <span class="small">model ${pct(l.model)}${l.edge != null ? ` · edge ${sgn(100 * l.edge, 1)}%` : ''} · proj ${fmt(l.proj)} · ${fmt(l.min, 0)} min${l.rank ? ` · opp ${ord(l.rank.rank)}/${l.rank.of} conceding` : ''}</span>
-    ${hx ? `<span class="small">hit rate → edge at ${o ? o.toFixed(2) : 'your price'}: ${hx}</span>` : ''}${closeTxt(l)}${liveLeg(l)}${exitTxt(l)}</div>`;
+    ${hx ? `<span class="small">hit rate → edge at ${o ? o.toFixed(2) : 'your price'}: ${hx}</span>` : ''}${closeTxt(l)}${liveLeg(l)}${hurtTxt(l)}</div>`;
 }
-// an over whose player went off in the first half and hasn't been back (saved from the 4th quarter on; before that,
-// from the live box score as "not back yet")
-function exitNow(l) {
-  if (l.exit1h) return { ...l.exit1h, sure: true };
-  if (l.exit1h === false || l.side !== 'over') return null;
+// a leg's in-game injury: saved once certain, else read from the live box score
+function hurtNow(l) {
+  const s = hurtSaved(l);
+  if (s) return { ...s, sure: true };
+  if (s === false) return null;
   const bx = ESPN_BOX[l.gid];
-  return bx && bx.state === 'in' ? exit1h(l, bx) : null;
+  return bx && bx.state === 'in' ? hurtOf(l, bx) : null;
 }
-function exitTxt(l) {
-  const x = exitNow(l);
+function hurtLine(x) {                            // one line, for the details table
+  return x.src === 'ej' ? `ejected at ${x.at}, ${halfTxt(x)}`
+    : x.src === 'espn' ? `ESPN listed ${x.st} during the game · went off at ${x.at}, ${halfTxt(x)}${x.back ? ` · came back on at ${x.back}` : ''}`
+    : `left at ${x.at}, ${halfTxt(x)}${x.min != null ? `, after ${x.min} min,` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}${x.likely ? ' (looks like an injury)' : ' (bench player)'}${x.inj ? ` · ESPN: ${x.inj}` : ''}`;
+}
+function hurtTxt(l) {
+  const x = hurtNow(l);
   if (!x) return '';
-  return `<div class="injw"><b>⚠ Left at ${esc(x.at)}${x.min != null ? ` (${x.min} min played)` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}</b>
-    <span>${x.likely ? 'Looks like an injury' : 'Bench player, so it may just be the coach'}${x.inj ? ` · ESPN now lists him: ${esc(x.inj)}` : ''}. If your bookie refunds overs when a player is injured before half-time, ${x.sure ? 'claim it' : 'keep an eye on it'}.</span></div>`;
+  const over = l.side === 'over';
+  const head = x.src === 'ej' ? `Ejected at ${x.at} (${halfTxt(x)})`
+    : x.src === 'espn' ? `Injured: ${x.st} (ESPN) · went off at ${x.at}, ${halfTxt(x)}`
+    : `Left at ${x.at} (${halfTxt(x)})${x.min != null ? ` after ${x.min} min` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}`;
+  const why = x.src === 'exit' ? `${x.likely ? 'Looks like an injury' : 'Bench player, so it may just be the coach'}${x.inj ? ` · ESPN now lists: ${x.inj}` : ''}. ` : '';
+  const tail = x.back ? `Came back on at ${x.back}.`
+    : x.src === 'ej' ? (over ? 'An ejection isn\'t an injury, so no injury refund.' : l.status === 'Pending' ? 'No more minutes: good for your under.' : '')
+    : over ? (l.status === 'Won' ? 'Your over had already won.' : x.q <= 2 ? `If your bookie refunds overs when a player is injured before half-time, ${x.sure ? 'claim it' : 'keep an eye on it'}.` : 'After half-time, so bookie injury refunds usually don\'t apply.')
+    : l.status === 'Pending' ? 'Fewer minutes from here: good for your under.' : '';
+  return `<div class="injw"><b>⚠ ${esc(head)}</b>${why || tail ? `<span>${esc(why + tail)}</span>` : ''}</div>`;
 }
+const hurtBadge = b => {
+  const x = b.legs.map(hurtNow).find(Boolean);
+  return x ? `<span class="st inj">${x.src === 'ej' ? 'Ejected' : x.back ? 'Hurt, back on' : x.src === 'espn' ? 'Injured' : 'Injury?'} · ${x.q <= 2 ? 'before HT' : 'after HT'}</span>` : '';
+};
 function legDetails(l, b) {
-  const rows = [['Bet', sideTxt(l)], ['Player', `${l.name} (${l.pos}, ${l.team})`], ['Game', `${l.game} · ${l.tip}`],
+  const rows = [['Bet', sideTxt(l)], ['Player', `${l.name}${numOf(l) ? ' #' + numOf(l) : ''} (${l.pos}, ${l.team})`], ['Game', `${l.game} · ${l.tip}`],
     ['Price when added', l.odds ? `${l.odds.toFixed(2)}${l.book ? ' at ' + l.book : ''}` : '–'],
     ['Model chance', l.model != null ? pct(l.model, 1) + (l.push ? ` (push ${pct(l.push, 1)})` : '') : '–'],
     ['Edge at that price', l.edge != null ? sgn(100 * l.edge, 1) + '%' : '–'], ['Projection', `${fmt(l.proj)} (season avg ${fmt(l.avg)})`],
@@ -2387,8 +2542,8 @@ function legDetails(l, b) {
       + (l.live ? ` (settled live ${whenFull(l.early)}; checked again at full time)` : l.early ? ` (settled live ${whenFull(l.early)}${l.fixed ? '' : ', confirmed at full time'})` : '')
       + (l.fixed ? ` - changed at the full-time check: settled ${l.fixed.was.toLowerCase()} ${l.fixed.how || 'live'} on ${l.fixed.live ?? '?'}` : '')
       + (l.recheck ? ' - one more look at the box score 30 min after the buzzer' : '')],
-    ...(l.side === 'over' ? [['First-half exit', l.exit1h ? `left at ${l.exit1h.at} after ${l.exit1h.min} min and didn't come back${l.exit1h.likely ? ' (looks like an injury)' : ' (bench player)'}${l.exit1h.inj ? ` · ESPN: ${l.exit1h.inj}` : ''}`
-      : l.exit1h === false ? 'no (checked at full time)' : 'not checked yet']] : []),
+    ['In-game injury', (() => { const h = hurtNow(l), sv = hurtSaved(l), bx = ESPN_BOX[l.gid];
+      return h ? hurtLine(h) : sv === false ? 'none (checked at full time)' : bx && bx.state === 'in' ? 'none so far' : 'not checked yet'; })()],
     ['Added to slip', l.addedAt ? whenFull(l.addedAt) : '–']];
   return `<dl class="kvt">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
 }
@@ -2413,7 +2568,7 @@ function betCard(b) {
   }
   const pl = plOf(b);
   return `<article class="betcard${isPrac(b) ? ' prac' : ''}" data-bet="${esc(b.id)}">
-    <div class="bc-top"><span class="st ${b.status.toLowerCase()}">${esc(b.status)}</span>${b.legs.some(l => { const x = liveBox(l); return x && x.state === 'in'; }) ? '<span class="st live">Live</span>' : ''}${isPrac(b) ? '<span class="st prac">Practice</span>' : ''}${b.legs.some(exitNow) ? '<span class="st inj">1st-half injury?</span>' : ''}<span class="small">${b.legs.length > 1 ? b.legs.length + '-leg multi · ' : ''}${esc(b.platform)} · placed ${esc(whenFull(b.placedAt))}</span>
+    <div class="bc-top"><span class="st ${b.status.toLowerCase()}">${esc(b.status)}</span>${b.legs.some(l => { const x = liveBox(l); return x && x.state === 'in'; }) ? '<span class="st live">Live</span>' : ''}${isPrac(b) ? '<span class="st prac">Practice</span>' : ''}${hurtBadge(b)}<span class="small">${b.legs.length > 1 ? b.legs.length + '-leg multi · ' : ''}${esc(b.platform)} · placed ${esc(whenFull(b.placedAt))}</span>
       <b class="plv ${plCls(pl)}">${b.status === 'Pending' ? '' : fmtPL(pl)}</b></div>
     ${b.legs.map(l => legLine(l, b)).join('')}
     <div class="bc-nums"><span>Odds <b>${b.oddsTaken.toFixed(2)}</b></span><span>Stake <b>${fmtMoney(b.stake)}</b></span>
@@ -2523,7 +2678,6 @@ function renderBetsTab(el) {
         if (moved) { l.side = side; if (isFinite(line)) l.line = line; l.id = [l.gid, l.pid, l.stat, l.side, l.line].join('|'); delete l.hits; }
         if (st !== l.status) { l.status = st; l.manual = st !== 'Pending'; if (st !== 'Won' && st !== 'Lost') l.actual = st === 'Pending' ? null : l.actual; if (st === 'Void') l.why = 'set by you'; delete l.live; delete l.recheck; }
         else if (moved && !l.manual) { l.status = 'Pending'; l.actual = null; delete l.live; delete l.recheck; delete l.early; delete l.fixed; }      // re-grade at the new line
-        if (moved) delete l.exit1h;
       });
       b.legs.forEach(l => recalcClose(l, b));          // CLV again at the new price / line, from the saved closing prices
       settleBet(b); saveBets(); EDIT_ID = null; renderTrk();
@@ -2707,7 +2861,7 @@ function legsCSV() {
     'injury', 'play_prob', 'matchup', 'rank_season', 'rank_l10', 'rank_effect', 'home_margin', 'total', 'blowout20', 'rest', 'b2b',
     ...HIT_WIN.flatMap(([w]) => [w + '_hits', w + '_games', w + '_push', w + '_avg', w + '_edge']), 'note', 'practice',
     'close_book', 'close_line', 'close_over', 'close_under', 'close_vig', 'close_fair_prob', 'close_fair_odds', 'clv', 'open_line', 'open_over', 'open_under',
-    'settled_live', 'changed_at_fulltime', 'left_1h', 'left_1h_likely'];
+    'settled_live', 'changed_at_fulltime', 'ingame_injury', 'ingame_injury_at', 'ingame_injury_before_ht', 'ingame_injury_likely'];
   const q = v => v == null ? '' : /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
   const rows = [];
   for (const b of BETS) for (const l of b.legs) {
@@ -2717,7 +2871,9 @@ function legsCSV() {
       l.inj, l.p, l.matchup, r.season ?? (l.rank && l.rank.basis === 'season' ? l.rank.rank : null), r.l10, r.effect, l.margin, l.total, l.blowout, l.rest, l.b2b == null ? null : l.b2b ? 1 : 0,
       ...HIT_WIN.flatMap(([w]) => { const x = l.hits && l.hits[w], e = hitEdge(x, o); return x ? [x.h, x.n, x.p, x.avg, e == null ? null : +e.toFixed(4)] : [null, null, null, null, null]; }), b.note, isPrac(b) ? 1 : 0,
       ...(() => { const c = l.close && !l.close.none ? l.close : null; return c ? [c.src, c.line, c.over, c.under, c.vig, c.fair, c.fairOdds, c.clv, ...(c.open || [null, null, null])] : Array(11).fill(null); })(),
-      l.early ? 1 : 0, l.fixed ? l.fixed.was + ' -> ' + l.status : null, l.exit1h ? l.exit1h.at : l.exit1h === false ? 0 : null, l.exit1h ? (l.exit1h.likely ? 1 : 0) : null].map(q).join(','));
+      l.early ? 1 : 0, l.fixed ? l.fixed.was + ' -> ' + l.status : null,
+      ...(() => { const h = hurtSaved(l); return h ? [h.src === 'espn' ? 'ESPN: ' + h.st + (h.back ? ', came back' : '') : h.src === 'ej' ? 'ejected' : 'left 1st half, not back', h.at, h.q <= 2 ? 1 : 0, h.src === 'exit' ? (h.likely ? 1 : 0) : 1]
+        : h === false ? ['none', null, null, null] : [null, null, null, null]; })()].map(q).join(','));
   }
   return cols.join(',') + '\n' + rows.join('\n');
 }
@@ -2887,7 +3043,7 @@ function showBets() {
     <section class="panel"><h2>Bet tracker</h2>
       <div class="bar" style="margin-bottom:12px">${seg('trkSub', [['bets', 'Bets'], ['analytics', 'Analytics']], TRK.sub === 'analytics' ? 'analytics' : 'bets')}</div>
       <div id="trk"></div>
-      <p class="note">Bets grade themselves from ESPN's box score (or the box scores the model publishes each run). A leg settles as soon as it's decided - an over once it's past the line, an under once it goes over - and is checked again with the full-time box score (and once more 30 minutes after the buzzer) in case the scorers change a rebound or assist. A player who doesn't take the court is void (stake back), and so is a whole-number line hit exactly. An over whose player leaves in the first half and doesn't come back is flagged "1st-half injury?" for bookie injury refunds.</p></section>
+      <p class="note">Bets grade themselves from ESPN's box score (or the box scores the model publishes each run). A leg settles as soon as it's decided - an over once it's past the line, an under once it goes over - and is checked again with the full-time box score (and once more 30 minutes after the buzzer) in case the scorers change a rebound or assist. A player who doesn't take the court is void (stake back), and so is a whole-number line hit exactly. During a game each leg shows whether the player is on court or on the bench, and for how long (game clock since the last substitution). Injuries are flagged on every bet with whether they came before or after half-time: when ESPN lists the player injured during the game, or the player leaves in the first half and doesn't come back (that's what bookie injury refunds on overs go by). Leaving in the second half isn't flagged on its own, as that's nearly always a blowout or the coach.</p></section>
     <section class="panel"><h2>Backup</h2><p class="note" style="margin:0 0 8px">Your bets are kept on this device, and in your account too once you sign in above. A copied backup is still a good idea now and then (Notes, email to yourself); restoring adds any bets you don't already have.</p>
       <div class="bar"><button class="btn sm ghost" type="button" id="bkcopy">Copy backup</button><button class="btn sm ghost" type="button" id="bkfile">Download file</button><button class="btn sm ghost" type="button" id="bkopen">Restore…</button></div>
       <div id="bkrest" hidden style="margin-top:8px"><textarea class="einp" id="bktext" rows="4" style="width:100%" placeholder="Paste a backup here"></textarea><div class="bar" style="margin-top:6px"><button class="btn sm" type="button" id="bkgo">Restore</button><span class="small" id="bkmsg"></span></div></div></section>`;
@@ -2917,6 +3073,7 @@ function showBets() {
   const lived = refreshLive().then(ok => { if (ok) rerenderBets(); });       // live numbers for games under way
   Promise.all([graded, lived]).then(() => { if (location.hash.startsWith('#/bets')) flushNotes(); });   // bets settled, results changed, injuries
   refreshCloses().then(ok => { if (ok) rerenderBets(); });     // closing prices for bets whose games have tipped off
+  loadJerseys().then(ok => { if (ok) rerenderBets(); });       // jersey numbers
   askClosing();                                                 // and make sure the cloud is there to take them
 }
 const hasSession =() => { try { return !!localStorage.getItem(SB_SESSION); } catch (e) { return false; } };
