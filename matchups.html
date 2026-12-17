@@ -2050,7 +2050,7 @@ const legStat = (l, row) => STAT[l.stat].parts.reduce((t, s) => t + (row[s] || 0
 // RECHECK_AFTER of the final buzzer is looked at once more after that (l.recheck). A changed result is kept in l.fixed.
 const RECHECK_AFTER = 30 * 60e3;
 function gradeLeg(l, box) {
-  const row = box.p[l.pid], was = l.live || l.recheck ? { status: l.status, actual: l.actual, how: l.live ? 'live' : 'at the buzzer' } : null;
+  const row = box.p[l.pid], was = (l.live || l.recheck) && !l.refund ? { status: l.status, actual: l.actual, how: l.live ? 'live' : 'at the buzzer' } : null;
   l.gradedAt = new Date().toISOString();
   delete l.live; delete l.recheck;
   if (box.end && box.at - box.end < RECHECK_AFTER) l.recheck = true;
@@ -2188,7 +2188,7 @@ function hurtOf(l, bx) {
   }
   return null;
 }
-const refundTip = (l, x) => l.side === 'over' && x.q <= 2 && !x.back && x.src !== 'ej' && l.status !== 'Won' ? ' Your over may get an injury refund - check your bookie.' : '';
+const refundTip = (l, x) => l.side === 'over' && x.q <= 2 && !x.back && x.src !== 'ej' && l.status !== 'Won' ? ' If he doesn\'t come back, your over is refunded.' : '';
 function hurtNote(l, x) {
   const who = `${l.name} (your ${sideTxt(l)})`;
   if (x.src === 'ej') return `${who} was ejected at ${x.at}, ${halfTxt(x)}.`;
@@ -2212,6 +2212,45 @@ function trackHurt(l, bx) {                       // keeps l.hurt up to date fro
   if (nv === undefined) delete l.hurt; else l.hurt = nv;
   return true;
 }
+// ---- injury refunds (user asked 17 Dec 2026): the bookie refunds an OVER in full when the player is hurt before
+// half-time and takes no further part. Unders are settled on the numbers as usual (normally winners). An over that had
+// already won stays a winner. The app refunds only once it's certain the player isn't coming back - at full time, or
+// during the game once ESPN lists him Out - and only for a confirmed injury: ESPN put him on its injury list after
+// tip-off. Sitting out the second half without a listing can be a minutes limit or the coach (Haliburton, 2 Dec 2026:
+// first game back in five weeks, played the first half only, 16 min), so that stays a warning you can act on yourself
+// (Edit -> Void). Ejections aren't injuries. A multi treats a refunded leg like any void leg. l.why = 'injury refund',
+// l.refund = { at, src, final, was }; a refund given during the game is looked at again at full time and taken back if
+// he came on again.
+const REFUND_WHY = 'injury refund';
+const refundOk = (l, h, final) => l.side === 'over' && !!h && h.q <= 2 && !h.back && h.src !== 'ej'
+  && (h.src === 'espn' || !!h.inj) && (final || (h.src === 'espn' && /^out\b/i.test(h.st || '')));
+function refundLeg(l, final) {                     // applies (or takes back) the refund on a leg; true if it changed
+  if (l.manual || l.side !== 'over') return false;
+  const h = hurtSaved(l), had = l.refund || null, refunded = l.status === 'Void' && l.why === REFUND_WHY;
+  if (l.status === 'Won') { if (had) { delete l.refund; return true; } return false; }       // a winner stays a winner
+  if (refundOk(l, h, final) && (l.status === 'Pending' || l.status === 'Lost' || refunded)) {
+    if (refunded && had && had.final === !!final) return false;
+    if (!had) note(`Injury refund: ${l.name} (your ${sideTxt(l)}) got hurt before half-time (off at ${h.at}${h.src === 'espn' ? ', ESPN: ' + h.st : h.inj ? ', ESPN: ' + h.inj : ''}) and ${final ? "didn't come back" : 'has been ruled out'}, so the over is refunded.`);
+    l.refund = { at: h.at, src: h.src, final: !!final, was: had ? had.was : l.status };
+    l.status = 'Void'; l.why = REFUND_WHY; delete l.live; delete l.early;
+    return true;
+  }
+  if (had && !refundOk(l, h, true)) {              // he came back on after all: it settles on his numbers again
+    delete l.refund;
+    if (refunded) {
+      delete l.why; l.status = 'Pending'; l.actual = null;
+      note(`${l.name} came back on, so the injury refund on your ${sideTxt(l)} is off - it settles on his numbers.`);
+    }
+    return true;
+  }
+  return false;
+}
+const unconfirmed = l => { const h = hurtSaved(l); return l.side === 'over' && l.status === 'Lost' && !l.manual && !!h && h.src === 'exit' && h.q <= 2 && !h.back && !h.inj; };
+// past legs the app never looked at for an injury: every settled over since 17 Nov was checked against ESPN by hand on
+// 17 Dec 2026. Only one was hurt before half-time and never came back - Jaylen Brown, MIA @ PHI 25 Nov (US): subbed off
+// with 1.2 s left in the 2nd quarter after 17 min, and hasn't played since (ESPN: Out). His legs get the record the app
+// would have saved (both are practice bets). Applied once, to legs with no injury record yet.
+const HURT_FIX = { '401909317|3917376': { src: 'exit', at: 'Q2 0:01', q: 2, min: 17, likely: true, inj: 'Out (has not played since)' } };
 
 // ---- fouls and foul trouble (user asked 2 Dec 2026). Six fouls and a player is out. Trouble goes by the game clock,
 // the usual coaching rule: 2 fouls in the 1st quarter, 3 in the 2nd, 4 in the 3rd, 5 in the 4th or overtime; big
@@ -2290,7 +2329,7 @@ function settleBet(b) {
 }
 // legs the app still grades: pending, settled live (full-time check to come), or graded right at the buzzer (looked at
 // once more RECHECK_AFTER later, when the scorers have finished). A result you set yourself is never touched.
-const toGrade = l => !l.manual && (l.status === 'Pending' || l.live || l.recheck);
+const toGrade = l => !l.manual && (l.status === 'Pending' || l.live || l.recheck || !!(l.refund && !l.refund.final && l.why === REFUND_WHY));
 const gradeNow = (l, bx) => !l.recheck || !bx.end || bx.at - bx.end >= RECHECK_AFTER;   // a re-check waits for a later box
 let GRADING = null;
 function gradeBets() {
@@ -2298,10 +2337,18 @@ function gradeBets() {
   GRADING = (async () => {
     const before = new Map(BETS.map(b => [b, b.status]));
     // settled legs not yet looked at for an in-game injury (graded from results.json, or before this existed): once each
-    const exitGids = () => new Set(BETS.flatMap(b => b.legs.filter(l => l.status !== 'Pending' && hurtSaved(l) === undefined
-      && Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3 && Date.now() - Date.parse(l.tip_iso) < 3 * 864e5).map(l => l.gid)));
+    const exitGids = () => new Set(BETS.flatMap(b => b.legs.filter(l => l.status !== 'Pending' && Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3
+      && (hurtSaved(l) === undefined ? Date.now() - Date.parse(l.tip_iso) < 3 * 864e5 : unconfirmed(l) && Date.now() - Date.parse(l.tip_iso) < 12 * 3600e3)).map(l => l.gid)));
+    // past legs fixed by hand (HURT_FIX), and any lost over that already has an injury record: refund if it qualifies
+    let swept = false;
+    for (const b of BETS) for (const l of b.legs) {
+      const fx = HURT_FIX[l.gid + '|' + l.pid];
+      if (fx && l.hurt === undefined && !l.exit1h) { l.hurt = { ...fx }; swept = true; }
+      if (l.status === 'Lost' && refundLeg(l, true)) swept = true;
+    }
+    if (swept) { BETS.forEach(settleBet); saveBets(); }
     const open = BETS.filter(b => b.legs.some(toGrade));
-    if (!open.length && !exitGids().size) return false;
+    if (!open.length && !exitGids().size) { if (swept) noteSettled(before); return swept; }
     let n = 0;
     if (open.length) {
       const res = await loadResults();
@@ -2309,20 +2356,20 @@ function gradeBets() {
       for (const b of open) for (const l of b.legs) {
         if (!toGrade(l)) continue;
         const g = res && res.games && res.games[l.gid];
-        if (g) { gradeLeg(l, boxFromResults(res, g)); n++; }
+        if (g) { gradeLeg(l, boxFromResults(res, g)); refundLeg(l, true); n++; }
         else if (Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3) need.add(l.gid);       // should be over by now
       }
       for (const gid of need) {
         const box = await espnBox(gid);
         if (!box || !box.final) continue;
-        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackHurt(l, box)) n++; if (trackFoul(l, box)) n++; }
+        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackHurt(l, box)) n++; if (trackFoul(l, box)) n++; if (refundLeg(l, box.final)) n++; }
       }
     }
     for (const gid of exitGids()) {
       const box = await espnBox(gid);
-      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackHurt(l, box)) n++;
+      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackHurt(l, box) | refundLeg(l, true)) n++;
     }
-    let changed = n > 0;
+    let changed = n > 0 || swept;
     for (const b of BETS) if (settleBet(b)) changed = true;
     noteSettled(before);
     if (changed) saveBets();
@@ -2355,6 +2402,7 @@ function refreshLive() {
         }
         if (trackHurt(l, bx)) n++;
         if (trackFoul(l, bx)) n++;
+        if (refundLeg(l, bx.final)) n++;
       }
     });
     if (n) { BETS.forEach(settleBet); noteSettled(before); saveBets(); }
@@ -2575,7 +2623,11 @@ function hurtTxt(l) {
   const why = x.src === 'exit' ? `${x.likely ? 'Looks like an injury' : 'Bench player, so it may just be the coach'}${x.inj ? ` · ESPN now lists: ${x.inj}` : ''}. ` : '';
   const tail = x.back ? `Came back on at ${x.back}.`
     : x.src === 'ej' ? (over ? 'An ejection isn\'t an injury, so no injury refund.' : l.status === 'Pending' ? 'No more minutes: good for your under.' : '')
-    : over ? (l.status === 'Won' ? 'Your over had already won.' : x.q <= 2 ? `If your bookie refunds overs when a player is injured before half-time, ${x.sure ? 'claim it' : 'keep an eye on it'}.` : 'After half-time, so bookie injury refunds usually don\'t apply.')
+    : over ? (l.status === 'Won' ? 'Your over had already won, so it stays a winner.'
+      : l.why === REFUND_WHY ? (l.refund && !l.refund.final ? 'Refunded: ESPN has ruled him out. If he comes back on after all, it goes back to settling on his numbers.' : 'Refunded: hurt before half-time and took no further part, so the over is refunded in full.')
+      : x.q > 2 ? 'After half-time, so no injury refund.'
+      : x.src === 'exit' && x.sure && !x.inj ? 'ESPN hasn\'t listed an injury, so the app hasn\'t refunded it (sitting out can be a minutes limit or the coach). If your bookie refunded it, set this leg to Void in Edit.'
+      : 'If he doesn\'t come back and it\'s an injury, the over is refunded - the app does it at full time, or as soon as ESPN rules him out.')
     : l.status === 'Pending' ? 'Fewer minutes from here: good for your under.' : '';
   return `<div class="injw"><b>⚠ ${esc(head)}</b>${why || tail ? `<span>${esc(why + tail)}</span>` : ''}</div>`;
 }
@@ -2929,7 +2981,7 @@ function legsCSV() {
     'injury', 'play_prob', 'matchup', 'rank_season', 'rank_l10', 'rank_effect', 'home_margin', 'total', 'blowout20', 'rest', 'b2b',
     ...HIT_WIN.flatMap(([w]) => [w + '_hits', w + '_games', w + '_push', w + '_avg', w + '_edge']), 'note', 'practice',
     'close_book', 'close_line', 'close_over', 'close_under', 'close_vig', 'close_fair_prob', 'close_fair_odds', 'clv', 'open_line', 'open_over', 'open_under',
-    'settled_live', 'changed_at_fulltime', 'ingame_injury', 'ingame_injury_at', 'ingame_injury_before_ht', 'ingame_injury_likely', 'fouls', 'foul_trouble'];
+    'settled_live', 'changed_at_fulltime', 'ingame_injury', 'ingame_injury_at', 'ingame_injury_before_ht', 'ingame_injury_likely', 'fouls', 'foul_trouble', 'void_reason'];
   const q = v => v == null ? '' : /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
   const rows = [];
   for (const b of BETS) for (const l of b.legs) {
@@ -2942,7 +2994,7 @@ function legsCSV() {
       l.early ? 1 : 0, l.fixed ? l.fixed.was + ' -> ' + l.status : null,
       ...(() => { const h = hurtSaved(l); return h ? [h.src === 'espn' ? 'ESPN: ' + h.st + (h.back ? ', came back' : '') : h.src === 'ej' ? 'ejected' : 'left 1st half, not back', h.at, h.q <= 2 ? 1 : 0, h.src === 'exit' ? (h.likely ? 1 : 0) : 1]
         : h === false ? ['none', null, null, null] : [null, null, null, null]; })(),
-      l.pf, l.foul ? (l.foul.lvl === 3 ? 'fouled out' + (l.foul.at ? ' at ' + l.foul.at : '') : `${FOUL_LBL[l.foul.lvl]}: ${l.foul.pf} fouls, ${l.foul.left}`) : null].map(q).join(','));
+      l.pf, l.foul ? (l.foul.lvl === 3 ? 'fouled out' + (l.foul.at ? ' at ' + l.foul.at : '') : `${FOUL_LBL[l.foul.lvl]}: ${l.foul.pf} fouls, ${l.foul.left}`) : null, l.status === 'Void' ? l.why || 'set by you' : null].map(q).join(','));
   }
   return cols.join(',') + '\n' + rows.join('\n');
 }
@@ -3112,7 +3164,7 @@ function showBets() {
     <section class="panel"><h2>Bet tracker</h2>
       <div class="bar" style="margin-bottom:12px">${seg('trkSub', [['bets', 'Bets'], ['analytics', 'Analytics']], TRK.sub === 'analytics' ? 'analytics' : 'bets')}</div>
       <div id="trk"></div>
-      <p class="note">Bets grade themselves from ESPN's box score (or the box scores the model publishes each run). A leg settles as soon as it's decided - an over once it's past the line, an under once it goes over - and is checked again with the full-time box score (and once more 30 minutes after the buzzer) in case the scorers change a rebound or assist. A player who doesn't take the court is void (stake back), and so is a whole-number line hit exactly. During a game each leg shows whether the player is on court or on the bench, and for how long (game clock since the last substitution). Injuries are flagged on every bet with whether they came before or after half-time: when ESPN lists the player injured during the game, or the player leaves in the first half and doesn't come back (that's what bookie injury refunds on overs go by). Leaving in the second half isn't flagged on its own, as that's nearly always a blowout or the coach. Each leg shows the player's fouls too, with a warning when they're in foul trouble for the time left: 2 fouls in the 1st quarter, 3 in the 2nd, 4 in the 3rd or 5 in the 4th until the last 2 minutes (in November games players in that spot lost about 40% of their next 6 minutes), big trouble one foul past that, and fouled out at 6.</p></section>
+      <p class="note">Bets grade themselves from ESPN's box score (or the box scores the model publishes each run). A leg settles as soon as it's decided - an over once it's past the line, an under once it goes over - and is checked again with the full-time box score (and once more 30 minutes after the buzzer) in case the scorers change a rebound or assist. A player who doesn't take the court is void (stake back), and so is a whole-number line hit exactly. During a game each leg shows whether the player is on court or on the bench, and for how long (game clock since the last substitution). Injuries are flagged on every bet with whether they came before or after half-time: when ESPN lists the player injured during the game, or the player leaves in the first half and doesn't come back. An over is refunded (void, stake back) when the player is hurt before half-time and takes no further part, as at the bookies: the app does it at full time, or earlier once ESPN rules him out, and only when ESPN lists an injury (sitting out without one can be a minutes limit - set those yourself in Edit if your bookie refunds them). Unders settle on the numbers as usual. Leaving in the second half isn't flagged on its own, as that's nearly always a blowout or the coach. Each leg shows the player's fouls too, with a warning when they're in foul trouble for the time left: 2 fouls in the 1st quarter, 3 in the 2nd, 4 in the 3rd or 5 in the 4th until the last 2 minutes (in November games players in that spot lost about 40% of their next 6 minutes), big trouble one foul past that, and fouled out at 6.</p></section>
     <section class="panel"><h2>Backup</h2><p class="note" style="margin:0 0 8px">Your bets are kept on this device, and in your account too once you sign in above. A copied backup is still a good idea now and then (Notes, email to yourself); restoring adds any bets you don't already have.</p>
       <div class="bar"><button class="btn sm ghost" type="button" id="bkcopy">Copy backup</button><button class="btn sm ghost" type="button" id="bkfile">Download file</button><button class="btn sm ghost" type="button" id="bkopen">Restore…</button></div>
       <div id="bkrest" hidden style="margin-top:8px"><textarea class="einp" id="bktext" rows="4" style="width:100%" placeholder="Paste a backup here"></textarea><div class="bar" style="margin-top:6px"><button class="btn sm" type="button" id="bkgo">Restore</button><span class="small" id="bkmsg"></span></div></div></section>`;
