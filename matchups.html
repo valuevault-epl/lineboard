@@ -2164,8 +2164,14 @@ function rotations(d, live, now) {
 // certain (ESPN / ejection at once, a first-half exit from the 4th quarter on); false = checked at full time, nothing.
 // Bets from before 2 Dec may have the older l.exit1h (overs only), read the same way.
 const halfTxt = x => x.q <= 2 ? 'before half-time' : 'after half-time';
+const atTxt = (x, par) => x.at === 'half-time' ? 'at half-time' : par ? `at ${x.at} (${halfTxt(x)})` : `at ${x.at}, ${halfTxt(x)}`;
 const hurtSaved = l => l.hurt !== undefined ? l.hurt : l.exit1h ? { src: 'exit', at: l.exit1h.at, q: +((/Q(\d)/.exec(l.exit1h.at) || [0, 2])[1]),
   min: l.exit1h.min, likely: l.exit1h.likely, inj: l.exit1h.inj } : l.exit1h;
+// replaced right at the start of the 3rd quarter = didn't come out after half-time (ESPN logs that change as a
+// substitution at Q3 12:00, which used to read as leaving after half-time: Haliburton 2 Dec, Nembhard on for him at
+// Q3 12:00). Counted as leaving at half-time, so before it.
+const atHT = e => e[2] === 3 && e[1] <= PSTART(3) + 1;
+const exQ = e => atHT(e) ? 2 : e[2], exAt = e => atHT(e) ? 'half-time' : posTxt(e[2], e[3]);
 function hurtOf(l, bx) {
   const row = bx && bx.p && bx.p[l.pid];
   if (!row || !bx.rot) return null;
@@ -2177,24 +2183,30 @@ function hurtOf(l, bx) {
   if (ok && j.pos) {                                // listed during the game: where was the player then?
     const prior = ev.filter(e => !e[4] || e[4] <= j.at).pop(), off = prior && !prior[0] ? prior : null;
     const back = ev.find(e => e[0] && e[4] > j.at);
-    return { src: 'espn', st: txt, at: off ? posTxt(off[2], off[3]) : posTxt(j.pos[0], j.pos[1]), q: off ? off[2] : j.pos[0],
+    return { src: 'espn', st: txt, at: off ? exAt(off) : posTxt(j.pos[0], j.pos[1]), q: off ? exQ(off) : j.pos[0],
       back: back ? posTxt(back[2], back[3]) : '', sure: true };
   }
-  if (!r.on && last && last[2] <= 2 && (bx.state === 'post' || bx.period >= 3)) {
+  if (!r.on && last && exQ(last) <= 2 && (bx.state === 'post' || bx.period >= 3)) {
     const sure = bx.state === 'post' || bx.period >= 4;
     if (!sure && !row.st) return null;
-    return { src: 'exit', at: posTxt(last[2], last[3]), q: last[2], min: row.min, sure,
+    return { src: 'exit', at: exAt(last), q: exQ(last), min: row.min, sure,
       likely: !!(row.st || ok || Math.max(l.avg_min || 0, l.min || 0) >= 20), inj: txt };
   }
   return null;
 }
-const refundTip = (l, x) => l.side === 'over' && x.q <= 2 && !x.back && x.src !== 'ej' && l.status !== 'Won' ? ' If the player doesn\'t come back, your over is refunded.' : '';
-function hurtNote(l, x) {
+// fin = the game is over: a confirmed injury gets its own refund note, an unlisted exit is left for you to decide
+const refundTip = (l, x, fin) => l.side !== 'over' || x.q > 2 || x.back || x.src === 'ej' || l.status === 'Won' ? ''
+  : !fin ? ' If the player doesn\'t come back, your over is refunded.' : confirmedHurt(x) ? ''
+  : ' ESPN hasn\'t listed an injury, so it isn\'t refunded automatically - if your bookie refunded it, set this leg to Void in Edit.';
+function hurtNote(l, x, fin) {
   const who = `${l.name} (your ${sideTxt(l)})`;
-  if (x.src === 'ej') return `${who} was ejected at ${x.at}, ${halfTxt(x)}.`;
-  if (x.src === 'espn') return `Injury: ${who} - ESPN lists ${x.st}. Went off at ${x.at}, ${halfTxt(x)}.${x.back ? ` Came back on at ${x.back}.` : refundTip(l, x)}`;
-  return `Injury watch: ${who} left at ${x.at}, before half-time, and hasn't come back${x.likely ? ' - looks like an injury' : ''}.${refundTip(l, x)}`;
+  if (x.src === 'ej') return `${who} was ejected ${atTxt(x)}.`;
+  if (x.src === 'espn') return `Injury: ${who} - ESPN lists ${x.st}. Went off ${atTxt(x)}.${x.back ? ` Came back on at ${x.back}.` : refundTip(l, x, fin)}`;
+  return `Injury watch: ${who} left ${atTxt(x)}, and ${fin ? "didn't" : "hasn't"} come back${x.likely ? ' - looks like an injury' : ''}.${refundTip(l, x, fin)}`;
 }
+// a confirmed injury (ESPN listed it, or an ejection) is never swapped for a weaker reading later on - ESPN's list moves
+// on (the listing date changes, a later status replaces it), and the refund hangs on it - unless he came back on
+const confirmedHurt = h => !!h && (h.src === 'espn' || h.src === 'ej' || !!h.inj);
 function trackHurt(l, bx) {                       // keeps l.hurt up to date from a box score; true if it changed
   if (!bx || !bx.rot) return false;
   const x = hurtOf(l, bx), old = hurtSaved(l);
@@ -2203,10 +2215,11 @@ function trackHurt(l, bx) {                       // keeps l.hurt up to date fro
     nv = { src: x.src, at: x.at, q: x.q };
     if (x.st) nv.st = x.st;
     if (x.back) nv.back = x.back;
-    if (x.src === 'exit') Object.assign(nv, { min: x.min, likely: x.likely, inj: x.inj });
-  } else if (bx.final || (!x && old)) nv = false;
+    if (x.src === 'exit') Object.assign(nv, { min: x.min, likely: x.likely, inj: x.inj || (old && old.src === 'exit' && old.inj) || '' });
+    if (confirmedHurt(old) && !confirmedHurt(nv) && !nv.back) nv = old;
+  } else if (bx.final || (!x && old)) nv = confirmedHurt(old) ? old : false;
   if (canon(nv) === canon(old) && l.exit1h === undefined) return false;
-  if (nv && (!old || old.src !== nv.src)) note(hurtNote(l, nv));
+  if (nv && (!old || old.src !== nv.src)) note(hurtNote(l, nv, bx.final));
   else if (nv && nv.back && !(old && old.back)) note(`${l.name} came back on at ${nv.back}.`);
   delete l.exit1h;
   if (nv === undefined) delete l.hurt; else l.hurt = nv;
@@ -2230,7 +2243,7 @@ function refundLeg(l, final) {                     // applies (or takes back) th
   if (l.status === 'Won') { if (had) { delete l.refund; return true; } return false; }       // a winner stays a winner
   if (refundOk(l, h, final) && (l.status === 'Pending' || l.status === 'Lost' || refunded)) {
     if (refunded && had && had.final === !!final) return false;
-    if (!had) note(`Injury refund: ${l.name} (your ${sideTxt(l)}) got hurt before half-time (off at ${h.at}${h.src === 'espn' ? ', ESPN: ' + h.st : h.inj ? ', ESPN: ' + h.inj : ''}) and ${final ? "didn't come back" : 'has been ruled out'}, so the over is refunded.`);
+    if (!had) note(`Injury refund: ${l.name} (your ${sideTxt(l)}) got hurt before half-time (off ${h.at === 'half-time' ? 'at half-time' : 'at ' + h.at}${h.src === 'espn' ? ', ESPN: ' + h.st : h.inj ? ', ESPN: ' + h.inj : ''}) and ${final ? "didn't come back" : 'has been ruled out'}, so the over is refunded.`);
     l.refund = { at: h.at, src: h.src, final: !!final, was: had ? had.was : l.status };
     l.status = 'Void'; l.why = REFUND_WHY; delete l.live; delete l.early;
     return true;
@@ -2249,8 +2262,13 @@ const unconfirmed = l => { const h = hurtSaved(l); return l.side === 'over' && l
 // past legs the app never looked at for an injury: every settled over since 17 Nov was checked against ESPN by hand on
 // 17 Dec 2026. Only one was hurt before half-time and never came back - Jaylen Brown, MIA @ PHI 25 Nov (US): subbed off
 // with 1.2 s left in the 2nd quarter after 17 min, and hasn't played since (ESPN: Out). His legs get the record the app
-// would have saved (both are practice bets). Applied once, to legs with no injury record yet.
-const HURT_FIX = { '401909317|3917376': { src: 'exit', at: 'Q2 0:01', q: 2, min: 17, likely: true, inj: 'Out (has not played since)' } };
+// would have saved (both are practice bets). Re-checked 17 Dec with the half-time fix above, plus that day's games:
+// Alex Caruso, SAC @ OKC 17 Dec - subbed off at Q2 6:01 after 8 min, never back, ESPN listed an ankle injury 4.5 h
+// after tip (Day-To-Day). Applied to a leg with no record, nothing found, or a first-half exit ESPN hadn't confirmed yet
+// (a phone that graded it before the listing went up).
+const HURT_FIX = {
+  '401909317|3917376': { src: 'exit', at: 'Q2 0:01', q: 2, min: 17, likely: true, inj: 'Out (has not played since)' },
+  '401910127|2991350': { src: 'exit', at: 'Q2 6:01', q: 2, min: 8, likely: true, inj: 'Day-To-Day (Ankle)' } };
 
 // ---- fouls and foul trouble (user asked 2 Dec 2026). Six fouls and a player is out. Trouble goes by the game clock,
 // the usual coaching rule: 2 fouls in the 1st quarter, 3 in the 2nd, 4 in the 3rd, 5 in the 4th or overtime; big
@@ -2343,7 +2361,8 @@ function gradeBets() {
     let swept = false;
     for (const b of BETS) for (const l of b.legs) {
       const fx = HURT_FIX[l.gid + '|' + l.pid];
-      if (fx && l.hurt === undefined && !l.exit1h) { l.hurt = { ...fx }; swept = true; }
+      const hs = fx && hurtSaved(l);
+      if (fx && (!hs || (hs.src === 'exit' && !hs.inj)) && canon(l.hurt) !== canon(fx)) { l.hurt = { ...fx }; delete l.exit1h; swept = true; }
       if (l.status === 'Lost' && refundLeg(l, true)) swept = true;
     }
     if (swept) { BETS.forEach(settleBet); saveBets(); }
@@ -2609,17 +2628,17 @@ function hurtNow(l) {
   return bx && bx.state === 'in' ? hurtOf(l, bx) : null;
 }
 function hurtLine(x) {                            // one line, for the details table
-  return x.src === 'ej' ? `ejected at ${x.at}, ${halfTxt(x)}`
-    : x.src === 'espn' ? `ESPN listed ${x.st} during the game · went off at ${x.at}, ${halfTxt(x)}${x.back ? ` · came back on at ${x.back}` : ''}`
-    : `left at ${x.at}, ${halfTxt(x)}${x.min != null ? `, after ${x.min} min,` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}${x.likely ? ' (looks like an injury)' : ' (bench player)'}${x.inj ? ` · ESPN: ${x.inj}` : ''}`;
+  return x.src === 'ej' ? `ejected ${atTxt(x)}`
+    : x.src === 'espn' ? `ESPN listed ${x.st} during the game · went off ${atTxt(x)}${x.back ? ` · came back on at ${x.back}` : ''}`
+    : `left ${atTxt(x)}${x.min != null ? `, after ${x.min} min,` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}${x.likely ? ' (looks like an injury)' : ' (bench player)'}${x.inj ? ` · ESPN: ${x.inj}` : ''}`;
 }
 function hurtTxt(l) {
   const x = hurtNow(l);
   if (!x) return '';
   const over = l.side === 'over';
-  const head = x.src === 'ej' ? `Ejected at ${x.at} (${halfTxt(x)})`
-    : x.src === 'espn' ? `Injured: ${x.st} (ESPN) · went off at ${x.at}, ${halfTxt(x)}`
-    : `Left at ${x.at} (${halfTxt(x)})${x.min != null ? ` after ${x.min} min` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}`;
+  const head = x.src === 'ej' ? `Ejected ${atTxt(x, 1)}`
+    : x.src === 'espn' ? `Injured: ${x.st} (ESPN) · went off ${atTxt(x)}`
+    : `Left ${atTxt(x, 1)}${x.min != null ? ` after ${x.min} min` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}`;
   const why = x.src === 'exit' ? `${x.likely ? 'Looks like an injury' : 'Bench player, so it may just be the coach'}${x.inj ? ` · ESPN now lists: ${x.inj}` : ''}. ` : '';
   const tail = x.back ? `Came back on at ${x.back}.`
     : x.src === 'ej' ? (over ? 'An ejection isn\'t an injury, so no injury refund.' : l.status === 'Pending' ? 'No more minutes: good for your under.' : '')
