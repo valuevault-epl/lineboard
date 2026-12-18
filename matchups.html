@@ -413,12 +413,33 @@ const prefs = Object.assign({ win: 'season', measure: 'raw', more: false, stat: 
   venue: 'all', script: 'all', lbSide: 'def', lbStat: 'pts', lbPos: 'PG', lbWin: 'season', lbMeasure: 'raw', lbDir: 'desc',
   lbTeamSort: 'pace', spotStat: 'pts', spotKey: 'boost', spotDir: 'top', spotDay: 'all', spotGame: 'all',
   propPick: [], propMk: ['pts', 'reb', 'ast', 'tpm'], propAlt: false, propView: 'value', propEdge: 5, propRank: 'any', propGap: null,
-  propBasis: 'season', propStat: 'all', propSide: 'all', propGame: 'all' }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch (e) { return {}; } })());
+  propBasis: 'season', propStat: 'all', propSide: 'all', propGame: 'all', propCap: true }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch (e) { return {}; } })());
 const save = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) {} };
 if (prefs.v !== 2) { prefs.measure = 'tonight'; prefs.lbSide = 'tonight'; prefs.v = 2; save(); }
 // Props "value only": how far the projection must be past the line, in the stat's own units (user's rule, 19 Nov 2026)
 const GAP_KEYS = [['pts', 'PTS'], ['reb', 'REB'], ['ast', 'AST'], ['tpm', '3PM'], ['other', 'Others']];
 prefs.propGap = Object.assign({ pts: 0.3, reb: 0.3, ast: 0.3, tpm: 0.2, other: 0 }, prefs.propGap || {});
+// Staking guide (user asked 18 Dec 2026: "cut out the 70%+ bets" and stake $100-200 by edge / model / back-to-back).
+// From 611 settled real singles, 18 Nov - 17 Dec games (flat return per bet):
+//   model 70%+: won 49% where the model said 74%, -12%       -> cut (hidden on Props, "no bet" in the slip)
+//   edge 15-30%, not a back-to-back: 145 bets, won 62% vs 52% needed, +19%, positive in both halves of the month -> $200
+//   edge 10-15%: 128 bets, -4%; under 10%: 211 bets, +1%      -> $125 / $100 (about break-even)
+//   edge 30%+ (model under 70%): 10 bets, -11%; back-to-backs: 56 bets, won 46%, -17%  -> $100
+// The model % inside 55-70% didn't separate winners from losers once the edge was known, so it only sets the cut.
+// Bands go by the numbers as the page shows them (model to the whole %, edge to 0.1%), so "70%" on screen is cut.
+const MODEL_CAP = 0.70;
+const overCap = p => p != null && +(100 * p).toFixed(0) >= 100 * MODEL_CAP;
+function stakeGuide(model, edge, b2b) {
+  if (model == null || edge == null) return null;
+  if (overCap(model)) return { amt: 0, why: 'model 70%+' };
+  const e = +(100 * edge).toFixed(1);
+  if (b2b) return { amt: 100, why: 'back-to-back' };
+  if (e >= 30) return { amt: 100, why: 'edge 30%+' };
+  if (e >= 15) return { amt: 200, why: 'edge 15–30%, not a back-to-back' };
+  if (e >= 10) return { amt: 125, why: 'edge 10–15%' };
+  return { amt: 100, why: e < 0 ? 'no edge at this price' : 'edge under 10%' };
+}
+const b2bOf = (team, g) => !!g && !!(team === g.home ? (g.rest || {}).b2b_h : (g.rest || {}).b2b_a);
 
 let IDX = null;
 const TEAMFILES = {};
@@ -1638,24 +1659,31 @@ function showProps() {
   const gapMin = stat => +(prefs.propGap[GAP_KEYS.some(g => g[0] === stat) ? stat : 'other']) || 0;
   const gapOf = (o, point) => { const mu = +(+o.mu).toFixed(1); return round2(o.side === 'over' ? mu - point : point - mu); };   // as fmt() shows it
   const useGap = prefs.propView === 'value';
-  const rows = list.map(o => {
-    if (!useGap) return o;
-    const ok = o.quotes.filter(q => gapOf(o, q.point) >= gapMin(o.stat) - 1e-9);          // quotes are best return first
+  // the staking guide's cut: a price the model gives 70%+ is dropped (another line for the same bet under 70% can still show)
+  const choose = (o, cap) => {
+    if (!useGap && !cap) return o;
+    const ok = o.quotes.filter(q => (!useGap || gapOf(o, q.point) >= gapMin(o.stat) - 1e-9) && (!cap || !overCap(q.prob.win)));   // quotes are best return first
     if (!ok.length) return null;
     if (ok[0] === o.best) return o;
     const best = ok[0];
     return { ...o, best, backup: MAIN_BOOKS.includes(best.book) ? null : ok.find(q => MAIN_BOOKS.includes(q.book)) || null };
-  }).filter(Boolean).map(o => ({ ...o, R: concedeRank(o.ge.opp, o.pl.pos, o.stat, prefs.propBasis) }))
-    .filter(o => (prefs.propView === 'all' || o.best.ev >= edge) && (prefs.propStat === 'all' || o.stat === prefs.propStat) &&
-      (prefs.propSide === 'all' || o.side === prefs.propSide) && (prefs.propGame === 'all' || o.gid === prefs.propGame) && rankOk(o))
-    .sort((a, b) => b.best.ev - a.best.ev);
+  };
+  const passes = o => (prefs.propView === 'all' || o.best.ev >= edge) && (prefs.propStat === 'all' || o.stat === prefs.propStat) &&
+    (prefs.propSide === 'all' || o.side === prefs.propSide) && (prefs.propGame === 'all' || o.gid === prefs.propGame) && rankOk(o);
+  const pickRows = cap => list.map(o => choose(o, cap)).filter(Boolean).map(o => ({ ...o, R: concedeRank(o.ge.opp, o.pl.pos, o.stat, prefs.propBasis) }))
+    .filter(passes).sort((a, b) => b.best.ev - a.best.ev);
+  const rows = pickRows(!!prefs.propCap);
+  const keyOf = o => [o.gid, o.pid, o.stat, o.side, o.alt ? o.best.point : ''].join('|');
+  const capCut = prefs.propCap ? (k => pickRows(false).filter(o => !k.has(keyOf(o))).length)(new Set(rows.map(keyOf))) : 0;   // bets the cut took off this list
+  const sgOf = o => stakeGuide(o.best.prob.win, o.best.ev, b2bOf(o.pl.team, o.g));
   const shown = rows.slice(0, 200), tok = ++PROP_TOKEN;
   const times = Object.values(PROPS.games).map(G => G.at).filter(Boolean);
   const rankSub = R => !R ? '' : prefs.propBasis === 'effect' ? `${sgn(100 * R.v, 0)}% vs usual` : `${fmt(R.v)} / game`;
   const results = !list.length ? `<section class="panel"><h2>Prop value</h2><p class="small">${Object.keys(PROPS.games).length ? 'None of the saved prices could be matched to players on tonight\'s slate.' : 'No prices yet. Pick games and markets above and tap <b>Get prop odds</b>.'}</p></section>`
     : `<section class="panel"><h2>Prop value · prices from ${esc(whenTxt(Math.min(...times)))}${Math.max(...times) - Math.min(...times) > 600e3 ? '–' + esc(whenTxt(Math.max(...times))) : ''}</h2>
     <div class="bar" style="margin-bottom:8px"><span class="lab">Show</span>${seg('propView', [['value', 'Value only'], ['all', 'Every line']], prefs.propView)}
-      <label class="small">Min edge <input class="inp" id="propEdge" type="number" inputmode="decimal" step="0.5" min="0" max="50" value="${esc(prefs.propEdge)}" style="width:64px"> %</label></div>
+      <label class="small">Min edge <input class="inp" id="propEdge" type="number" inputmode="decimal" step="0.5" min="0" max="50" value="${esc(prefs.propEdge)}" style="width:64px"> %</label>
+      <label class="small"><input type="checkbox" id="propCap" ${prefs.propCap ? 'checked' : ''}> Hide model 70%+</label></div>
     ${useGap ? `<div class="bar" style="margin-bottom:8px"><span class="lab">Proj past the line</span>${GAP_KEYS.map(([k, l]) => `<label class="small">${l} <input class="inp" data-gap="${k}" type="number" inputmode="decimal" step="0.1" min="0" max="20" value="${esc(prefs.propGap[k])}" style="width:68px"></label>`).join('')}</div>` : ''}
     <div class="bar" style="margin-bottom:8px"><span class="lab">Opponent</span>${seg('propRank', [['any', 'Any'], ['ends', 'Top 8 or bottom 8'], ['with', 'Overs vs top 8 · unders vs bottom 8']], prefs.propRank)}
       <select class="sel" id="propBasis" aria-label="Rank teams on">${RANK_BASIS.map(([k, l]) => `<option value="${k}"${k === prefs.propBasis ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
@@ -1664,7 +1692,9 @@ function showProps() {
     <div class="bar" style="margin-bottom:12px"><span class="lab">Game</span><select class="sel" id="propGame" aria-label="Game" style="max-width:100%"><option value="all">All priced games</option>${gamesHere.map(id => gameById(id)).map(g => `<option value="${g.id}"${g.id === prefs.propGame ? ' selected' : ''}>${esc(g.away)} @ ${esc(g.home)} · ${esc(g.tip)}</option>`).join('')}</select></div>
     <p class="pcount" role="status"><b>${rows.length}</b> bet${rows.length === 1 ? '' : 's'} match${rows.length === 1 ? 'es' : ''} these filters${rows.length ? `<span class="small">${
       [['over', 'over'], ['under', 'under']].map(([k, l]) => { const n = rows.filter(o => o.side === k).length; return n ? `${n} ${l}${n > 1 ? 's' : ''}` : ''; }).filter(Boolean).join(', ')} · ${
-      [...new Set(rows.map(o => o.stat))].map(s => `${rows.filter(o => o.stat === s).length} ${STAT[s].short}`).join(', ')} · ${new Set(rows.map(o => o.pid)).size} player${new Set(rows.map(o => o.pid)).size === 1 ? '' : 's'} in ${new Set(rows.map(o => o.gid)).size} game${new Set(rows.map(o => o.gid)).size === 1 ? '' : 's'}${rows.length > shown.length ? ` · table shows the top ${shown.length}` : ''}</span>` : ''}</p>
+      [...new Set(rows.map(o => o.stat))].map(s => `${rows.filter(o => o.stat === s).length} ${STAT[s].short}`).join(', ')} · ${new Set(rows.map(o => o.pid)).size} player${new Set(rows.map(o => o.pid)).size === 1 ? '' : 's'} in ${new Set(rows.map(o => o.gid)).size} game${new Set(rows.map(o => o.gid)).size === 1 ? '' : 's'}${rows.length > shown.length ? ` · table shows the top ${shown.length}` : ''}</span>` : ''}${
+      capCut ? `<span class="small" style="flex-basis:100%">${capCut} more at model 70%+ hidden (the staking guide cuts them)</span>` : ''}${
+      rows.length ? `<span class="small" style="flex-basis:100%">Staking guide: ${[200, 125, 100, 0].map(a => { const n = rows.filter(o => (sgOf(o) || {}).amt === a).length; return n ? `${n} ${a ? `at $${a}` : 'no bet (model 70%+)'}` : ''; }).filter(Boolean).join(', ')}</span>` : ''}</p>
     <div class="tw"><table class="props"><thead><tr><th>Player</th><th>Bet</th><th class="n">Price</th><th class="n">Model</th><th class="n">Edge</th><th class="n">Opp rank</th><th class="n">Proj</th><th class="n">Hit L20</th><th><span class="sr">Slip</span></th></tr></thead><tbody>
     ${shown.map((o, i) => {
       const b = o.best, fair = b.prob.win > 0 ? (1 - b.prob.push) / b.prob.win : null;
@@ -1673,7 +1703,7 @@ function showProps() {
         <td style="white-space:nowrap"><b>${o.side === 'over' ? 'Over' : 'Under'} ${lineTxt(b.point)}</b> ${STAT[o.stat].short}${o.alt ? ' <span class="badge">alt</span>' : ''}${others ? `<span class="sub">${esc(others)}</span>` : ''}</td>
         <td class="n"><b>${b.price.toFixed(2)}</b><span class="sub">${esc(BOOK_NAME[b.book] || b.book)}</span>${o.backup ? `<span class="sub">or ${esc(quoteTxt(o.backup, b.point))} (${sgn(100 * o.backup.ev, 1)}%)</span>` : ''}</td>
         <td class="n" style="${heatP(b.prob.win)}">${pct(b.prob.win)}<span class="sub">fair ${fmt(fair, 2)}</span></td>
-        <td class="n">${evTxt(b.ev)}</td>
+        <td class="n">${evTxt(b.ev)}${(sg => !sg ? '' : `<span class="sub">${sg.amt ? `<b>$${sg.amt}</b>${sg.why === 'back-to-back' ? ' b2b' : ''}` : '<b class="down">no bet</b>'}</span>`)(sgOf(o))}</td>
         <td class="n" style="${o.R ? heatRank(o.R.rank, o.R.of) : ''}">${o.R ? ord(o.R.rank) : '–'}<span class="sub">${esc(rankSub(o.R))}</span></td>
         <td class="n">${fmt(o.mu)}<span class="sub">${sgn(gapOf(o, b.point), 1)} past line</span><span class="sub">avg ${fmt(seasonAvg(o.pl, o.stat))}</span></td>
         <td class="n" data-hit="${tok}-${i}"><span class="small">…</span></td>
@@ -1684,7 +1714,8 @@ function showProps() {
     <p class="note"><b>Edge</b> = the model's expected return at the best price (Betfair after commission); <b>value only</b> shows edges at or above your minimum.
       <b>Proj past the line</b> = how far tonight's projection is beyond the line in your bet's direction (over: projection − line; under: line − projection), in points, rebounds and so on; value only also needs at least your minimum for that stat (Others = PRA, the other combos, steals and blocks). If the best price's line is too close, the best price that passes is shown instead. Model = chance from tonight's projection (the same numbers as the player pages, projected game script), assuming he plays, because bets are void if he doesn't take the court. Main lines: each bookie's own line competes and the best return is shown, with the other books under the bet; “or SB …” is the best at Sportsbet/TAB/Betfair when the top price is elsewhere.</p>
     <p class="note"><b>Opp rank</b> = where tonight's opponent ranks among all 30 teams for conceding that stat to his position (1st = gives up the most, as on Leaderboards › Conceded). <b>Top 8</b> suits overs, <b>bottom 8</b> unders. Per-position defence numbers are mostly noise this early in a season, and the model % already includes the (shrunk) matchup effect, so the rank filter narrows the list; it doesn't add edge on its own.</p>
-    <p class="note">The projections have been checked against real box scores, never against bookie prop prices (there's no price history), so treat edges as a shortlist rather than proven value. Edges of 15%+ usually mean the bookie knows something the model doesn't (a minutes limit, a role change, late injury news) - check the news before betting.${unmatched.length ? ` Not matched to a player on the slate: ${esc(unmatched.slice(0, 8).join(', '))}${unmatched.length > 8 ? ` and ${unmatched.length - 8} more` : ''}.` : ''}</p>
+    <p class="note"><b>Stake</b> (under the edge) = the staking guide from your first 611 settled bets (18 Nov – 17 Dec games): <b>$200</b> at a 15–30% edge when the team isn't on a back-to-back (those won 62% where 52% was needed); <b>$125</b> at 10–15%; <b>$100</b> under 10%, at 30%+ or on any back-to-back (back-to-backs won 46%). <b>Model 70%+</b> is cut: those won 49% when the model said 74%, so <b>Hide model 70%+</b> drops any price at 70% or more (a different line for the same bet under 70% can still show).</p>
+    <p class="note">The model's chances have run about 7 points too high overall (61.9% said, 54.5% won), so an edge here is the model's view, not money in the bank. Big edges can mean the bookie knows something the model doesn't (a minutes limit, a role change, late injury news) - check the news before betting.${unmatched.length ? ` Not matched to a player on the slate: ${esc(unmatched.slice(0, 8).join(', '))}${unmatched.length > 8 ? ` and ${unmatched.length - 8} more` : ''}.` : ''}</p>
   </section>`;
   view.innerHTML = fetchPanel + results;
 
@@ -1705,6 +1736,7 @@ function showProps() {
   });
   if (!list.length) return;
   onSeg(view, (k, v) => { prefs[k] = v; save(); showProps(); });
+  $('#propCap').addEventListener('change', e => { prefs.propCap = e.target.checked; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); });
   $('#propEdge').addEventListener('change', e => { const v = parseFloat(e.target.value); if (isFinite(v) && v >= 0 && v <= 50) { prefs.propEdge = v; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); } });
   $('#propBasis').addEventListener('change', e => { prefs.propBasis = e.target.value; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); });
   $$('[data-gap]', view).forEach(inp => inp.addEventListener('change', () => {
@@ -1875,8 +1907,8 @@ function addToSlip(spec) {
 }
 const inSlip = (gid, pid, stat, side, line) => SLIP.some(l => l.id === [gid, pid, stat, side, line].join('|'));
 
-// no stake suggestion or unit sizes here: the user stakes by confidence (17 Nov 2026), in dollars, with quick-stake
-// buttons they set themselves (TRK.presets)
+// no units or Kelly here: the user stakes in dollars (17 Nov 2026) with quick-stake buttons they set themselves
+// (TRK.presets). Since 18 Dec a single also shows the staking guide's amount (stakeGuide) as a tap-to-fill button.
 let PRE_EDIT = false;
 const amt = v => Number.isInteger(+v) ? String(+v) : (+v).toFixed(2);
 function tidyPresets() {
@@ -1908,11 +1940,15 @@ function renderSlip() {
     platform: (SLIP.find(l => PLATFORMS.includes(l.book)) || {}).book || 'Sportsbet', other: '', note: '' });
   const odds = parseFloat(f.odds), ch = slipChance();
   const ev = ch && odds > 1 ? ch.win * odds + ch.push - 1 : null;
+  const sg = SLIP.length === 1 && ch ? stakeGuide(ch.win, ev != null ? ev : SLIP[0].edge, !!SLIP[0].b2b) : null;
+  const sgHTML = SLIP.length > 1 ? '<p class="note" style="margin:0">Staking guide: singles only.</p>'
+    : !sg ? '' : sg.amt ? `<p class="note sugg" style="margin:0">Staking guide: <button type="button" class="prebtn${+f.stake === sg.amt ? ' on' : ''}" data-sugg="${sg.amt}">$${sg.amt}</button> ${esc(sg.why)}${ev == null ? ' (at the listed price)' : ''}</p>`
+    : `<p class="note err" style="margin:0">Staking guide: <b>no bet</b> - the model says ${pct(ch.win)}, and bets at 70%+ won 49% when the model said 74%.</p>`;
   el.innerHTML = `<div class="sheet-head"><h2>${TRK.practice ? 'Practice slip' : 'Bet slip'}</h2>${SLIP.length ? '<button class="linkbtn" id="slipclear" type="button">Clear</button>' : ''}<button class="xbtn" id="slipclose" type="button" aria-label="Close">×</button></div>
     ${pracSwitch('sprac')}
     ${SLIP.length ? SLIP.map((l, i) => `<div class="slipleg"><div><b>${esc(sideTxt(l))}</b> · ${esc(l.name)} <span class="badge pos">${esc(l.pos)}</span>
         <span class="sub">${esc(l.team)} ${l.home ? 'vs' : '@'} ${esc(l.opp)} · ${esc(l.tip)}</span>
-        <span class="sub">${l.odds ? `@ ${l.odds.toFixed(2)}${l.book ? ' ' + esc(l.book) : ''} · ` : ''}model ${pct(l.model)}${l.edge != null ? ` · edge ${sgn(100 * l.edge, 1)}%` : ''} · proj ${fmt(l.proj)}${l.rank ? ` · opp ${ord(l.rank.rank)}` : ''}</span>
+        <span class="sub">${l.odds ? `@ ${l.odds.toFixed(2)}${l.book ? ' ' + esc(l.book) : ''} · ` : ''}model ${pct(l.model)}${l.edge != null ? ` · edge ${sgn(100 * l.edge, 1)}%` : ''} · proj ${fmt(l.proj)}${l.rank ? ` · opp ${ord(l.rank.rank)}` : ''}${l.b2b ? ' · <b style="color:var(--warn)">back-to-back</b>' : ''}</span>
         ${l.hits ? `<span class="sub hitrow">${esc(hitsTxt(l))}</span>` : ''}</div>
         <button class="xbtn" type="button" data-rm="${i}" aria-label="Remove ${esc(l.name)}">×</button></div>`).join('')
       : '<p class="small">Empty. Tap <b>+</b> on the Props tab, or <b>Add to slip</b> under a player\'s price check.</p>'}
@@ -1923,6 +1959,7 @@ function renderSlip() {
         ? TRK.presets.map((v, i) => `<span class="preinp">$<input type="number" inputmode="decimal" step="0.5" min="0.5" value="${v}" data-pi="${i}" aria-label="Quick stake ${i + 1}"><button type="button" data-prm="${i}" aria-label="Remove $${amt(v)}">×</button></span>`).join('')
           + (TRK.presets.length < 8 ? '<button type="button" class="linkbtn" id="preadd">+ Add</button>' : '') + '<button type="button" class="btn sm" id="predone">Done</button>'
         : TRK.presets.map(v => `<button type="button" class="prebtn${+f.stake === v ? ' on' : ''}" data-pre="${v}">$${amt(v)}</button>`).join('') + '<button type="button" class="linkbtn" id="preedit">Edit</button>'}</div>
+      ${sgHTML}
       <p class="note" style="margin:0">${SLIP.length > 1 ? `${SLIP.length}-leg ${new Set(SLIP.map(l => l.gid)).size < SLIP.length ? 'same-game multi' : 'multi'}: legs multiply to ${prodOdds.toFixed(2)}; put in the price the bookie actually gave you. ` : ''}${
         ch ? `Model ${pct(ch.win, 1)}${odds > 1 ? ` → edge <b class="${plCls(ev)}">${sgn(100 * ev, 1)}%</b>` : ''}.`
         : SLIP.length > 1 ? 'No combined model chance for same-game legs: they win and lose together, so multiplying their chances would overstate it.' : ''}</p>
@@ -1941,9 +1978,10 @@ function renderSlip() {
   if (!SLIP.length) return;
   const keepF = () => { f.odds = $('#sodds').value; f.stake = $('#sstake').value; f.platform = $('#splat').value; f.other = $('#sother').value; f.note = $('#snote').value; };
   $('#sodds').addEventListener('change', () => { keepF(); renderSlip(); });
-  $('#sstake').addEventListener('input', () => { keepF(); $$('[data-pre]', el).forEach(b => b.classList.toggle('on', +b.dataset.pre === +f.stake && f.stake !== '')); });
+  $('#sstake').addEventListener('input', () => { keepF(); $$('[data-pre], [data-sugg]', el).forEach(b => b.classList.toggle('on', +(b.dataset.pre || b.dataset.sugg) === +f.stake && f.stake !== '')); });
   // quick stakes: tap to fill the stake; Edit to change, add or remove them (saved on this device)
   $$('[data-pre]', el).forEach(b => b.onclick = () => { keepF(); f.stake = String(+b.dataset.pre); renderSlip(); });
+  $$('[data-sugg]', el).forEach(b => b.onclick = () => { keepF(); f.stake = String(+b.dataset.sugg); renderSlip(); });
   if ($('#preedit')) $('#preedit').onclick = () => { keepF(); PRE_EDIT = true; renderSlip(); };
   $$('[data-pi]', el).forEach(inp => inp.addEventListener('input', () => { const v = parseFloat(inp.value); if (v > 0) { TRK.presets[+inp.dataset.pi] = round2(v); saveTrk(); } }));
   $$('[data-prm]', el).forEach(b => b.onclick = () => { keepF(); TRK.presets.splice(+b.dataset.prm, 1); saveTrk(); renderSlip(); });
