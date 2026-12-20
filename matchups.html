@@ -1311,9 +1311,10 @@ function showSpots() {
 // markets); finding the games is free. Prices are kept on the phone, so filters and reopening cost nothing.
 const ODDS_API = 'https://api.the-odds-api.com/v4/sports/basketball_nba/';
 // PAUSED_BOOKS: bookies switched off for now. Nothing is fetched from them, saved or synced prices from them are
-// ignored, and they're off the bet slip's bookie list. PointsBet, Ladbrokes and Neds were paused 17 Nov 2026 and
-// brought back 20 Dec 2026 (user asked, with Dabble added and a bookie switch on the Props tab). value.html has its own.
-const PAUSED_BOOKS = [];
+// ignored, and they're off the bet slip's bookie list and the Props tab's bookie switch. PointsBet, Ladbrokes and Neds
+// were paused 17 Nov 2026, brought back with Dabble added 20 Dec, then paused again with Dabble 21 Dec 2026 (user:
+// "temporary disable these bookies... I'll tell you when to bring them back"). value.html has its own.
+const PAUSED_BOOKS = ['ladbrokes_au', 'neds', 'pointsbetau', 'dabble_au'];
 // in this order in the bookie switch, and first-listed wins when bookies are level on price
 const ALL_BOOKS = [['sportsbet', 'Sportsbet'], ['tab', 'TAB'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds'], ['pointsbetau', 'PointsBet'], ['dabble_au', 'Dabble'], ['betfair_ex_au', 'Betfair']];
 const BOOKS = ALL_BOOKS.filter(b => !PAUSED_BOOKS.includes(b[0]));
@@ -1677,7 +1678,7 @@ function showProps() {
       <label class="pill"><input type="checkbox" id="propalt" ${prefs.propAlt ? 'checked' : ''}><span>+ Alt lines (20+ style)</span></label></div></div>
     <div class="bar" style="margin-top:4px"><button class="btn" id="propgo" type="button" ${!keys.length || !cost() || PROP_BUSY ? 'disabled' : ''}>Get prop odds</button><span class="small" id="propcost">${esc(costTxt())}</span></div>
     <p class="note ${PROP_MSG ? PROP_MSG.cls : ''}" id="propmsg">${PROP_MSG ? esc(PROP_MSG.text) : ''}</p>
-    <p class="note">Prices from ${esc(BOOK_LIST)} (Betfair after your ${+(commNow() * 100).toFixed(2)}% commission) via The Odds API, with the same keys and credits as the odds check (Dabble only comes through on a paid Odds API plan). More bookies don't cost more per market (up to 10 count once), but a market only one of them has up still costs its credit. ✓ = prices saved on this device (and synced, if you're signed in); getting a game again replaces those markets.</p>
+    <p class="note">Prices from ${esc(BOOK_LIST)} (Betfair after your ${+(commNow() * 100).toFixed(2)}% commission) via The Odds API, with the same keys and credits as the odds check${BOOKS.some(b => PAID_BOOKS.includes(b[0])) ? ' (Dabble only comes through on a paid Odds API plan)' : ''}. More bookies don't cost more per market (up to 10 count once), but a market only one of them has up still costs its credit. ✓ = prices saved on this device (and synced, if you're signed in); getting a game again replaces those markets.</p>
   </section>`;
 
   const { list, unmatched } = propOptions();
