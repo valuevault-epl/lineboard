@@ -416,7 +416,7 @@ const prefs = Object.assign({ win: 'season', measure: 'raw', more: false, stat: 
   venue: 'all', script: 'all', lbSide: 'def', lbStat: 'pts', lbPos: 'PG', lbWin: 'season', lbMeasure: 'raw', lbDir: 'desc',
   lbTeamSort: 'pace', spotStat: 'pts', spotKey: 'boost', spotDir: 'top', spotDay: 'all', spotGame: 'all',
   propPick: [], propMk: ['pts', 'reb', 'ast', 'tpm'], propAlt: false, propView: 'value', propEdge: 5, propRank: 'any', propGap: null,
-  propBasis: 'season', propStat: 'all', propSide: 'all', propGame: 'all', propCap: true, propBook: 'all', propMinOdds: 1.6 }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch (e) { return {}; } })());
+  propBasis: 'season', propStat: 'all', propSide: 'all', propGame: 'all', propCap: true, propBook: 'all', propMinOdds: 1.6, propHidePlaced: true }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch (e) { return {}; } })());
 const save = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) {} };
 if (prefs.v !== 2) { prefs.measure = 'tonight'; prefs.lbSide = 'tonight'; prefs.v = 2; save(); }
 // Props "value only": how far the projection must be past the line, in the stat's own units (user's rule, 19 Nov 2026)
@@ -1716,17 +1716,23 @@ function showProps() {
   };
   const passes = o => (prefs.propView === 'all' || o.best.ev >= edge) && (prefs.propStat === 'all' || o.stat === prefs.propStat) &&
     (prefs.propSide === 'all' || o.side === prefs.propSide) && (prefs.propGame === 'all' || o.gid === prefs.propGame) && rankOk(o);
-  const pickAll = cap => list.map(o => atBook(o, prefs.propBook)).filter(Boolean).map(o => choose(o, cap)).filter(Boolean).map(o => ({ ...o, R: concedeRank(o.ge.opp, o.pl.pos, o.stat, prefs.propBasis) }))
-    .filter(passes).sort((a, b) => b.best.ev - a.best.ev);
+  const pickAll = (cap, withPlaced) => list.map(o => atBook(o, prefs.propBook)).filter(Boolean).map(o => choose(o, cap)).filter(Boolean).map(o => ({ ...o, R: concedeRank(o.ge.opp, o.pl.pos, o.stat, prefs.propBasis) }))
+    .filter(passes).filter(o => withPlaced || !hidePlaced || !isPlaced(o)).sort((a, b) => b.best.ev - a.best.ev);
   // One bet per player per stat: over or under, main or alt line, whichever has the biggest edge. Points and threes
   // share one spot (threes are points), so a player gets the better of the two (user, 21 Dec 2026: "I want only 1 bet
   // for each market for each player... when there's points and threes for the same player I want the one with the
   // bigger edge"). After the filters, so a stat or side filter still shows its own best bet.
   const slotOf = o => [o.gid, o.pid, o.stat === 'tpm' ? 'pts' : o.stat].join('|');
   const onePer = all => { const seen = new Set(); return all.filter(o => !seen.has(slotOf(o)) && seen.add(slotOf(o))); };   // best edge first
+  // Bets already placed come off the list, so nothing gets placed twice (user, 27 Dec 2026). The whole spot goes: that
+  // player's stat (points and threes together), any line or side, in any bet or multi you've logged in the mode
+  // you're in (real or practice). "Hide bets I've placed" off shows them again, marked.
+  const placed = new Set(BETS.filter(b => !!b.practice === !!TRK.practice).flatMap(b => b.legs || []).filter(l => l.gid && l.pid && l.stat).map(slotOf));
+  const hidePlaced = prefs.propHidePlaced !== false, isPlaced = o => placed.has(slotOf(o));
   const pickRows = cap => onePer(pickAll(cap));
   const allRows = pickAll(!!prefs.propCap), rows = onePer(allRows);
   const extraCut = allRows.length - rows.length;              // other lines for the same player and stat (or PTS vs 3PM)
+  const placedCut = hidePlaced && placed.size ? onePer(pickAll(!!prefs.propCap, true)).filter(isPlaced).length : 0;   // placed already
   const keyOf = o => [o.gid, o.pid, o.stat, o.side, o.best.point].join('|');
   const capCut = prefs.propCap ? (k => pickRows(false).filter(o => !k.has(keyOf(o))).length)(new Set(rows.map(keyOf))) : 0;   // bets the cut took off this list
   const sgOf = o => stakeGuide(o.best.prob.win, o.best.ev, b2bOf(o.pl.team, o.g));
@@ -1738,7 +1744,8 @@ function showProps() {
     <div class="bar" style="margin-bottom:8px"><span class="lab">Show</span>${seg('propView', [['value', 'Value only'], ['all', 'Any edge']], prefs.propView)}
       <label class="small">Min edge <input class="inp" id="propEdge" type="number" inputmode="decimal" step="0.5" min="0" max="50" value="${esc(prefs.propEdge)}" style="width:64px"> %</label>
       <label class="small">Min odds <input class="inp" id="propMinOdds" type="number" inputmode="decimal" step="0.05" min="1" max="20" value="${esc(minOdds.toFixed(2))}" style="width:68px"></label>
-      <label class="small"><input type="checkbox" id="propCap" ${prefs.propCap ? 'checked' : ''}> Hide model 70%+</label></div>
+      <label class="small"><input type="checkbox" id="propCap" ${prefs.propCap ? 'checked' : ''}> Hide model 70%+</label>
+      <label class="small"><input type="checkbox" id="propHidePlaced" ${hidePlaced ? 'checked' : ''}> Hide bets I've placed</label></div>
     ${useGap ? `<div class="bar" style="margin-bottom:8px"><span class="lab">Proj past the line</span>${GAP_KEYS.map(([k, l]) => `<label class="small">${l} <input class="inp" data-gap="${k}" type="number" inputmode="decimal" step="0.1" min="0" max="20" value="${esc(prefs.propGap[k])}" style="width:68px"></label>`).join('')}</div>` : ''}
     <div class="bar" style="margin-bottom:8px"><span class="lab">Opponent</span>${seg('propRank', [['any', 'Any'], ['ends', 'Top 8 or bottom 8'], ['with', 'Overs vs top 8 · unders vs bottom 8']], prefs.propRank)}
       <select class="sel" id="propBasis" aria-label="Rank teams on">${RANK_BASIS.map(([k, l]) => `<option value="${k}"${k === prefs.propBasis ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
@@ -1749,6 +1756,7 @@ function showProps() {
     <p class="pcount" role="status"><b>${rows.length}</b> bet${rows.length === 1 ? '' : 's'} match${rows.length === 1 ? 'es' : ''} these filters${rows.length ? `<span class="small">${
       [['over', 'over'], ['under', 'under']].map(([k, l]) => { const n = rows.filter(o => o.side === k).length; return n ? `${n} ${l}${n > 1 ? 's' : ''}` : ''; }).filter(Boolean).join(', ')} · ${
       [...new Set(rows.map(o => o.stat))].map(s => `${rows.filter(o => o.stat === s).length} ${STAT[s].short}`).join(', ')} · ${new Set(rows.map(o => o.pid)).size} player${new Set(rows.map(o => o.pid)).size === 1 ? '' : 's'} in ${new Set(rows.map(o => o.gid)).size} game${new Set(rows.map(o => o.gid)).size === 1 ? '' : 's'}${rows.length > shown.length ? ` · table shows the top ${shown.length}` : ''}</span>` : ''}${
+      placedCut ? `<span class="small" style="flex-basis:100%">${placedCut} you've already placed ${placedCut > 1 ? 'are' : 'is'} hidden${TRK.practice ? ' (practice bets)' : ''}</span>` : ''}${
       extraCut ? `<span class="small" style="flex-basis:100%">${extraCut} other line${extraCut > 1 ? 's' : ''} for the same players left out (one bet per player per stat, points or threes)</span>` : ''}${
       capCut ? `<span class="small" style="flex-basis:100%">${capCut} more at model 70%+ hidden (the staking guide cuts them)</span>` : ''}${
       rows.length ? `<span class="small" style="flex-basis:100%">Staking guide: ${[200, 125, 100, 0].map(a => { const n = rows.filter(o => (sgOf(o) || {}).amt === a).length; return n ? `${n} ${a ? `at $${a}` : 'no bet (model 70%+)'}` : ''; }).filter(Boolean).join(', ')}</span>` : ''}</p>
@@ -1760,7 +1768,7 @@ function showProps() {
       // level bookies are all listed, each a button that puts the bet on the slip at that bookie
       const bookCell = ties.length > 1 ? `<span class="sub">level at ${ties.length}</span><span class="bks">${ties.map(q => `<button class="bkbtn" type="button" data-bk="${i}" data-book="${q.book}" data-key="${esc(key)}" aria-label="${esc(`Put ${o.pl.name} ${o.side} ${lineTxt(b.point)} on the slip at ${BOOK_NAME[q.book] || q.book}`)}">${esc(BOOK_NAME[q.book] || q.book)}</button>`).join('')}</span>`
         : `<span class="sub">${esc(BOOK_NAME[b.book] || b.book)}</span>${o.side === 'over' && noHurtRefundAt(BOOK_NAME[b.book]) ? '<span class="sub">no injury refund</span>' : ''}`;
-      return `<tr class="click" data-o="${i}"><td><span class="pname">${esc(o.pl.name)}</span> <span class="badge pos">${o.pl.pos}</span> ${statusBadge(o.ge)}${(m => m == null ? '' : `<span class="badge bad">started${m >= 0 ? ` ${m} min ago` : ''}</span>`)(startedAgo(o.g))}<span class="sub">${esc(o.pl.team)} ${o.pl.team === o.g.home ? 'vs' : '@'} ${esc(o.ge.opp)} · ${esc(o.g.tip)}</span></td>
+      return `<tr class="click" data-o="${i}"><td><span class="pname">${esc(o.pl.name)}</span> <span class="badge pos">${o.pl.pos}</span> ${isPlaced(o) ? '<span class="badge warn">already placed</span> ' : ''}${statusBadge(o.ge)}${(m => m == null ? '' : `<span class="badge bad">started${m >= 0 ? ` ${m} min ago` : ''}</span>`)(startedAgo(o.g))}<span class="sub">${esc(o.pl.team)} ${o.pl.team === o.g.home ? 'vs' : '@'} ${esc(o.ge.opp)} · ${esc(o.g.tip)}</span></td>
         <td style="white-space:nowrap"><b>${o.side === 'over' ? 'Over' : 'Under'} ${lineTxt(b.point)}</b> ${STAT[o.stat].short}${o.alt ? ' <span class="badge">alt</span>' : ''}${others ? `<span class="sub">${esc(others)}</span>` : ''}</td>
         <td class="n"><b>${b.price.toFixed(2)}</b>${bookCell}${o.backup && !ties.includes(o.backup) ? `<span class="sub">or ${esc(quoteTxt(o.backup, b.point))} (${sgn(100 * o.backup.ev, 1)}%)</span>` : ''}</td>
         <td class="n" style="${heatP(b.prob.win)}">${pct(b.prob.win)}<span class="sub">fair ${fmt(fair, 2)}</span></td>
@@ -1800,6 +1808,7 @@ function showProps() {
   if (!list.length) return;
   onSeg(view, (k, v) => { prefs[k] = v; save(); showProps(); });
   $('#propCap').addEventListener('change', e => { prefs.propCap = e.target.checked; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); });
+  $('#propHidePlaced').addEventListener('change', e => { prefs.propHidePlaced = e.target.checked; save(); rerenderProps(); });
   $('#propEdge').addEventListener('change', e => { const v = parseFloat(e.target.value); if (isFinite(v) && v >= 0 && v <= 50) { prefs.propEdge = v; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); } });
   $('#propMinOdds').addEventListener('change', e => { const v = parseFloat(e.target.value); if (isFinite(v) && v >= 1 && v <= 20) { prefs.propMinOdds = Math.round(v * 100) / 100; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); } });
   $('#propBasis').addEventListener('change', e => { prefs.propBasis = e.target.value; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); });
@@ -2087,6 +2096,7 @@ function renderSlip() {
     BETS.unshift(bet); saveBets();
     SLIP = []; saveSlip(); SLIP_FORM = null;
     openSlip(false); renderSlip(); refreshAddButtons();       // renderSlip while closed just resets the button's count
+    rerenderProps();                                 // the bet just placed comes off the Props list
     askClosing();                                   // the cloud takes this game's closing prices just before tip-off
     toast(bet.practice ? 'Practice bet placed - it\'s in the Bets tab, kept out of your real totals.' : 'Bet placed - it\'s in the Bets tab.');
     if (location.hash.startsWith('#/bets')) renderTrk();
