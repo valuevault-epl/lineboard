@@ -1313,8 +1313,9 @@ const ODDS_API = 'https://api.the-odds-api.com/v4/sports/basketball_nba/';
 // PAUSED_BOOKS: bookies switched off for now. Nothing is fetched from them, saved or synced prices from them are
 // ignored, and they're off the bet slip's bookie list and the Props tab's bookie switch. PointsBet, Ladbrokes and Neds
 // were paused 17 Nov 2026, brought back with Dabble added 20 Dec, then paused again with Dabble 21 Dec 2026 (user:
-// "temporary disable these bookies... I'll tell you when to bring them back"). value.html has its own.
-const PAUSED_BOOKS = ['ladbrokes_au', 'neds', 'pointsbetau', 'dabble_au'];
+// "temporary disable these bookies... I'll tell you when to bring them back"). PointsBet back on 26 Dec 2026 (user
+// asked). value.html has its own.
+const PAUSED_BOOKS = ['ladbrokes_au', 'neds', 'dabble_au'];
 // in this order in the bookie switch, and first-listed wins when bookies are level on price
 const ALL_BOOKS = [['sportsbet', 'Sportsbet'], ['tab', 'TAB'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds'], ['pointsbetau', 'PointsBet'], ['dabble_au', 'Dabble'], ['betfair_ex_au', 'Betfair']];
 const BOOKS = ALL_BOOKS.filter(b => !PAUSED_BOOKS.includes(b[0]));
@@ -1327,6 +1328,11 @@ const BOOK_SHORT = { sportsbet: 'SB', tab: 'TAB', pointsbetau: 'PB', ladbrokes_a
 // it and it's left out for a week (lineboard:odds:paidRefused), so free keys still get everyone else's prices.
 const PAID_BOOKS = ['dabble_au'];
 const PAID_SKIP_MS = 7 * 864e5;
+// Bookies with no injury protection: they don't refund an OVER when the player gets hurt before half-time (user,
+// 26 Dec 2026: PointsBet "don't offer injury protection before HT", so it's "settled as a loss"). Matched on the
+// bet's bookie (where it was placed), spaces and capitals ignored.
+const NO_HURT_REFUND = ['PointsBet'];
+const noHurtRefundAt = name => NO_HURT_REFUND.some(n => String(name || '').replace(/\s+/g, '').toLowerCase() === n.toLowerCase());
 const MAIN_BOOKS = ['sportsbet', 'tab', 'betfair_ex_au'];     // as on the odds check: a backup when the best is elsewhere
 const PROP_MKTS = [['pts', 'player_points'], ['reb', 'player_rebounds'], ['ast', 'player_assists'], ['tpm', 'player_threes'],
   ['pra', 'player_points_rebounds_assists'], ['pr', 'player_points_rebounds'], ['pa', 'player_points_assists'],
@@ -1753,7 +1759,7 @@ function showProps() {
       const others = o.quotes.filter(q => !ties.includes(q)).slice(0, 4).map(q => quoteTxt(q, b.point)).join(' · ');
       // level bookies are all listed, each a button that puts the bet on the slip at that bookie
       const bookCell = ties.length > 1 ? `<span class="sub">level at ${ties.length}</span><span class="bks">${ties.map(q => `<button class="bkbtn" type="button" data-bk="${i}" data-book="${q.book}" data-key="${esc(key)}" aria-label="${esc(`Put ${o.pl.name} ${o.side} ${lineTxt(b.point)} on the slip at ${BOOK_NAME[q.book] || q.book}`)}">${esc(BOOK_NAME[q.book] || q.book)}</button>`).join('')}</span>`
-        : `<span class="sub">${esc(BOOK_NAME[b.book] || b.book)}</span>`;
+        : `<span class="sub">${esc(BOOK_NAME[b.book] || b.book)}</span>${o.side === 'over' && noHurtRefundAt(BOOK_NAME[b.book]) ? '<span class="sub">no injury refund</span>' : ''}`;
       return `<tr class="click" data-o="${i}"><td><span class="pname">${esc(o.pl.name)}</span> <span class="badge pos">${o.pl.pos}</span> ${statusBadge(o.ge)}${(m => m == null ? '' : `<span class="badge bad">started${m >= 0 ? ` ${m} min ago` : ''}</span>`)(startedAgo(o.g))}<span class="sub">${esc(o.pl.team)} ${o.pl.team === o.g.home ? 'vs' : '@'} ${esc(o.ge.opp)} · ${esc(o.g.tip)}</span></td>
         <td style="white-space:nowrap"><b>${o.side === 'over' ? 'Over' : 'Under'} ${lineTxt(b.point)}</b> ${STAT[o.stat].short}${o.alt ? ' <span class="badge">alt</span>' : ''}${others ? `<span class="sub">${esc(others)}</span>` : ''}</td>
         <td class="n"><b>${b.price.toFixed(2)}</b>${bookCell}${o.backup && !ties.includes(o.backup) ? `<span class="sub">or ${esc(quoteTxt(o.backup, b.point))} (${sgn(100 * o.backup.ev, 1)}%)</span>` : ''}</td>
@@ -2349,10 +2355,20 @@ function trackHurt(l, bx) {                       // keeps l.hurt up to date fro
 const REFUND_WHY = 'injury refund';
 const refundOk = (l, h, final) => l.side === 'over' && !!h && h.q <= 2 && !h.back && h.src !== 'ej'
   && (h.src === 'espn' || !!h.inj) && (final || (h.src === 'espn' && /^out\b/i.test(h.st || '')));
-function refundLeg(l, final) {                     // applies (or takes back) the refund on a leg; true if it changed
+const betOfLeg = l => BETS.find(b => b.legs.includes(l));
+function refundLeg(l, final, b = betOfLeg(l)) {   // applies (or takes back) the refund on a leg; true if it changed
   if (l.manual || l.side !== 'over') return false;
   const h = hurtSaved(l), had = l.refund || null, refunded = l.status === 'Void' && l.why === REFUND_WHY;
   if (l.status === 'Won') { if (had) { delete l.refund; return true; } return false; }       // a winner stays a winner
+  if (b && noHurtRefundAt(b.platform)) {          // no injury protection here: the over settles on his numbers
+    if (!had && !refunded) return false;
+    delete l.refund;
+    if (refunded) {
+      delete l.why; l.status = 'Pending'; l.actual = null;
+      note(`${b.platform} doesn't refund overs for injuries, so your ${l.name} ${sideTxt(l)} settles on the numbers.`);
+    }
+    return true;
+  }
   if (refundOk(l, h, final) && (l.status === 'Pending' || l.status === 'Lost' || refunded)) {
     if (refunded && had && had.final === !!final) return false;
     if (!had) note(`Injury refund: ${l.name} (your ${sideTxt(l)}) got hurt before half-time (off ${h.at === 'half-time' ? 'at half-time' : 'at ' + h.at}${h.src === 'espn' ? ', ESPN: ' + h.st : h.inj ? ', ESPN: ' + h.inj : ''}) and ${final ? "didn't come back" : 'has been ruled out'}, so the over is refunded.`);
@@ -2475,7 +2491,7 @@ function gradeBets() {
       const fx = HURT_FIX[l.gid + '|' + l.pid];
       const hs = fx && hurtSaved(l);
       if (fx && (!hs || (hs.src === 'exit' && !hs.inj)) && canon(l.hurt) !== canon(fx)) { l.hurt = { ...fx }; delete l.exit1h; swept = true; }
-      if (l.status === 'Lost' && refundLeg(l, true)) swept = true;
+      if ((l.status === 'Lost' || (l.why === REFUND_WHY && noHurtRefundAt(b.platform))) && refundLeg(l, true, b)) swept = true;
     }
     if (swept) { BETS.forEach(settleBet); saveBets(); }
     const open = BETS.filter(b => b.legs.some(toGrade));
@@ -2487,18 +2503,18 @@ function gradeBets() {
       for (const b of open) for (const l of b.legs) {
         if (!toGrade(l)) continue;
         const g = res && res.games && res.games[l.gid];
-        if (g) { gradeLeg(l, boxFromResults(res, g)); refundLeg(l, true); n++; }
+        if (g) { gradeLeg(l, boxFromResults(res, g)); refundLeg(l, true, b); n++; }
         else if (Date.now() - Date.parse(l.tip_iso) > 2 * 3600e3) need.add(l.gid);       // should be over by now
       }
       for (const gid of need) {
         const box = await espnBox(gid);
         if (!box || !box.final) continue;
-        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackHurt(l, box)) n++; if (trackFoul(l, box)) n++; if (refundLeg(l, box.final)) n++; }
+        for (const b of BETS) for (const l of b.legs) if (l.gid === gid) { if (toGrade(l) && gradeNow(l, box)) { gradeLeg(l, box); n++; } if (trackHurt(l, box)) n++; if (trackFoul(l, box)) n++; if (refundLeg(l, box.final, b)) n++; }
       }
     }
     for (const gid of exitGids()) {
       const box = await espnBox(gid);
-      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackHurt(l, box) | refundLeg(l, true)) n++;
+      if (box && box.final) for (const b of BETS) for (const l of b.legs) if (l.gid === gid && trackHurt(l, box) | refundLeg(l, true, b)) n++;
     }
     let changed = n > 0 || swept;
     for (const b of BETS) if (settleBet(b)) changed = true;
@@ -2533,7 +2549,7 @@ function refreshLive() {
         }
         if (trackHurt(l, bx)) n++;
         if (trackFoul(l, bx)) n++;
-        if (refundLeg(l, bx.final)) n++;
+        if (refundLeg(l, bx.final, b)) n++;
       }
     });
     if (n) { BETS.forEach(settleBet); noteSettled(before); saveBets(); }
@@ -2715,7 +2731,7 @@ function legLine(l, b) {
   return `<div class="bc-leg ${l.status.toLowerCase()}"><div><b>${esc(sideTxt(l))}</b> · <a href="#/p/${esc(l.pid)}/${esc(l.gid)}">${esc(l.name)}</a>${numOf(l) ? ` <span class="jn">#${esc(numOf(l))}</span>` : ''} <span class="badge pos">${esc(l.pos)}</span>${res}</div>
     <span class="small">${esc(l.team)} ${l.home ? 'vs' : '@'} ${esc(l.opp)} · ${esc(l.tip)}${l.odds ? ` · leg @ ${l.odds.toFixed(2)}${l.book ? ' ' + esc(l.book) : ''}` : ''}</span>
     <span class="small">model ${pct(l.model)}${l.edge != null ? ` · edge ${sgn(100 * l.edge, 1)}%` : ''} · proj ${fmt(l.proj)} · ${fmt(l.min, 0)} min${l.rank ? ` · opp ${ord(l.rank.rank)}/${l.rank.of} conceding` : ''}</span>
-    ${hx ? `<span class="small">hit rate → edge at ${o ? o.toFixed(2) : 'your price'}: ${hx}</span>` : ''}${closeTxt(l)}${liveLeg(l)}${foulTxt(l)}${hurtTxt(l)}</div>`;
+    ${hx ? `<span class="small">hit rate → edge at ${o ? o.toFixed(2) : 'your price'}: ${hx}</span>` : ''}${closeTxt(l)}${liveLeg(l)}${foulTxt(l)}${hurtTxt(l, b)}</div>`;
 }
 // foul trouble on a leg still to be decided, while the game is on
 const liveFoul = l => { const bx = ESPN_BOX[l.gid]; return l.status === 'Pending' && bx && bx.state === 'in' ? foulOf(l, bx) : null; };
@@ -2744,7 +2760,7 @@ function hurtLine(x) {                            // one line, for the details t
     : x.src === 'espn' ? `ESPN listed ${x.st} during the game · went off ${atTxt(x)}${x.back ? ` · came back on at ${x.back}` : ''}`
     : `left ${atTxt(x)}${x.min != null ? `, after ${x.min} min,` : ''} and ${x.sure ? "didn't come back" : "hasn't come back yet"}${x.likely ? ' (looks like an injury)' : ' (bench player)'}${x.inj ? ` · ESPN: ${x.inj}` : ''}`;
 }
-function hurtTxt(l) {
+function hurtTxt(l, b) {
   const x = hurtNow(l);
   if (!x) return '';
   const over = l.side === 'over';
@@ -2755,6 +2771,7 @@ function hurtTxt(l) {
   const tail = x.back ? `Came back on at ${x.back}.`
     : x.src === 'ej' ? (over ? 'An ejection isn\'t an injury, so no injury refund.' : l.status === 'Pending' ? 'No more minutes: good for your under.' : '')
     : over ? (l.status === 'Won' ? 'Your over had already won, so it stays a winner.'
+      : b && noHurtRefundAt(b.platform) ? `${b.platform} doesn't refund overs when the player gets hurt, so it settles on the numbers${l.status === 'Lost' ? ' (a loss)' : ''}.`
       : l.why === REFUND_WHY ? (l.refund && !l.refund.final ? 'Refunded: ESPN has ruled the player out. If the player comes back on after all, it goes back to settling on the numbers.' : 'Refunded: hurt before half-time and took no further part, so the over is refunded in full.')
       : x.q > 2 ? 'After half-time, so no injury refund.'
       : x.src === 'exit' && x.sure && !x.inj ? 'ESPN hasn\'t listed an injury, so the app hasn\'t refunded it (sitting out can be a minutes limit or the coach). If your bookie refunded it, set this leg to Void in Edit.'
