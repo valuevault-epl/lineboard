@@ -1314,8 +1314,8 @@ const ODDS_API = 'https://api.the-odds-api.com/v4/sports/basketball_nba/';
 // ignored, and they're off the bet slip's bookie list and the Props tab's bookie switch. PointsBet, Ladbrokes and Neds
 // were paused 17 Nov 2026, brought back with Dabble added 20 Dec, then paused again with Dabble 21 Dec 2026 (user:
 // "temporary disable these bookies... I'll tell you when to bring them back"). PointsBet back on 26 Dec 2026 (user
-// asked). value.html has its own.
-const PAUSED_BOOKS = ['ladbrokes_au', 'neds', 'dabble_au'];
+// asked) and off again 30 Dec 2026 (user: "turn off pointsbet"). value.html has its own.
+const PAUSED_BOOKS = ['ladbrokes_au', 'neds', 'pointsbetau', 'dabble_au'];
 // in this order in the bookie switch, and first-listed wins when bookies are level on price
 const ALL_BOOKS = [['sportsbet', 'Sportsbet'], ['tab', 'TAB'], ['ladbrokes_au', 'Ladbrokes'], ['neds', 'Neds'], ['pointsbetau', 'PointsBet'], ['dabble_au', 'Dabble'], ['betfair_ex_au', 'Betfair']];
 const BOOKS = ALL_BOOKS.filter(b => !PAUSED_BOOKS.includes(b[0]));
