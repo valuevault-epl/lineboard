@@ -416,9 +416,12 @@ const prefs = Object.assign({ win: 'season', measure: 'raw', more: false, stat: 
   venue: 'all', script: 'all', lbSide: 'def', lbStat: 'pts', lbPos: 'PG', lbWin: 'season', lbMeasure: 'raw', lbDir: 'desc',
   lbTeamSort: 'pace', spotStat: 'pts', spotKey: 'boost', spotDir: 'top', spotDay: 'all', spotGame: 'all',
   propPick: [], propMk: ['pts', 'reb', 'ast', 'tpm'], propAlt: false, propView: 'value', propEdge: 5, propRank: 'any', propGap: null,
-  propBasis: 'season', propStat: 'all', propSide: 'all', propGame: 'all', propCap: true, propBook: 'all', propMinOdds: 1.6, propHidePlaced: true }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch (e) { return {}; } })());
+  propBasis: 'season', propStat: 'all', propSide: 'all', propGame: 'all', propCap: true, propBook: 'all', propMinOdds: 1.7, propHidePlaced: true, propHideInj: true, propNoU3: true }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch (e) { return {}; } })());
 const save = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) {} };
 if (prefs.v !== 2) { prefs.measure = 'tonight'; prefs.lbSide = 'tonight'; prefs.v = 2; save(); }
+// min odds up from 1.60 to 1.70 (user, 2 Jan 2027, from the results review: bets under 1.70 lost money in both halves).
+// Once: a phone that saved 1.60 (or anything under 1.70) moves up; a higher minimum you set yourself stays.
+if (!prefs.mo17) { if (!(parseFloat(prefs.propMinOdds) >= 1.7)) prefs.propMinOdds = 1.7; prefs.mo17 = 1; save(); }
 // Props "value only": how far the projection must be past the line, in the stat's own units (user's rule, 19 Nov 2026)
 const GAP_KEYS = [['pts', 'PTS'], ['reb', 'REB'], ['ast', 'AST'], ['tpm', '3PM'], ['other', 'Others']];
 prefs.propGap = Object.assign({ pts: 0.3, reb: 0.3, ast: 0.3, tpm: 0.2, other: 0 }, prefs.propGap || {});
@@ -1705,8 +1708,8 @@ function showProps() {
   const gapOf = (o, point) => { const mu = +(+o.mu).toFixed(1); return round2(o.side === 'over' ? mu - point : point - mu); };   // as fmt() shows it
   const useGap = prefs.propView === 'value';
   // minimum odds on every bet shown, alt lines and main lines alike (user, 21 Dec 2026: "for all these rules and all other
-  // bets as well, I want minimum 1.6 odds"). The bookie's price as shown; 1.60 itself is fine.
-  const minOdds = (v => isFinite(v) && v >= 1 && v <= 20 ? v : 1.6)(parseFloat(prefs.propMinOdds));
+  // bets as well, I want minimum 1.6 odds"; raised to 1.70 on 2 Jan 2027). The bookie's price as shown; 1.70 itself is fine.
+  const minOdds = (v => isFinite(v) && v >= 1 && v <= 20 ? v : 1.7)(parseFloat(prefs.propMinOdds));
   // the staking guide's cut: a price the model gives 70%+ is dropped (another line for the same bet under 70% can still show)
   const choose = (o, cap) => {
     const ok = o.quotes.filter(q => q.price >= minOdds - 1e-9 && (!useGap || gapOf(o, q.point) >= gapMin(o.stat) - 1e-9) && (!cap || !overCap(q.prob.win)));   // quotes are best return first
@@ -1716,8 +1719,16 @@ function showProps() {
   };
   const passes = o => (prefs.propView === 'all' || o.best.ev >= edge) && (prefs.propStat === 'all' || o.stat === prefs.propStat) &&
     (prefs.propSide === 'all' || o.side === prefs.propSide) && (prefs.propGame === 'all' || o.gid === prefs.propGame) && rankOk(o);
-  const pickAll = (cap, withPlaced) => list.map(o => atBook(o, prefs.propBook)).filter(Boolean).map(o => choose(o, cap)).filter(Boolean).map(o => ({ ...o, R: concedeRank(o.ge.opp, o.pl.pos, o.stat, prefs.propBasis) }))
-    .filter(passes).filter(o => withPlaced || !hidePlaced || !isPlaced(o)).sort((a, b) => b.best.ev - a.best.ev);
+  // skips from the 2 Jan 2027 results review (user: "lets do these"), each its own box under Skip:
+  //   on the injury report (questionable, doubtful, day-to-day, probable, "missed last game"...): 1,120 real singles to
+  //   2 Jan, those lost money before and after 19 Dec. A status you set yourself ("override") isn't a listing.
+  //   under threes: lost in both halves; the threes spread is already fitted on every player-game, so it's skipped, not re-fit.
+  const skipInj = prefs.propHideInj !== false, skipU3 = prefs.propNoU3 !== false;
+  const injOf = o => { const s = String((o.ge || {}).status || '').trim(); return s && !/^override/i.test(s) ? s : ''; };
+  const isU3 = o => o.stat === 'tpm' && o.side === 'under';
+  const pickAll = (cap, keep = {}) => list.map(o => atBook(o, prefs.propBook)).filter(Boolean).map(o => choose(o, cap)).filter(Boolean).map(o => ({ ...o, R: concedeRank(o.ge.opp, o.pl.pos, o.stat, prefs.propBasis) }))
+    .filter(passes).filter(o => keep.placed || !hidePlaced || !isPlaced(o)).filter(o => keep.inj || !skipInj || !injOf(o))
+    .filter(o => keep.u3 || !skipU3 || !isU3(o)).sort((a, b) => b.best.ev - a.best.ev);
   // One bet per player per stat: over or under, main or alt line, whichever has the biggest edge. Points and threes
   // share one spot (threes are points), so a player gets the better of the two (user, 21 Dec 2026: "I want only 1 bet
   // for each market for each player... when there's points and threes for the same player I want the one with the
@@ -1732,7 +1743,9 @@ function showProps() {
   const pickRows = cap => onePer(pickAll(cap));
   const allRows = pickAll(!!prefs.propCap), rows = onePer(allRows);
   const extraCut = allRows.length - rows.length;              // other lines for the same player and stat (or PTS vs 3PM)
-  const placedCut = hidePlaced && placed.size ? onePer(pickAll(!!prefs.propCap, true)).filter(isPlaced).length : 0;   // placed already
+  const placedCut = hidePlaced && placed.size ? onePer(pickAll(!!prefs.propCap, { placed: true })).filter(isPlaced).length : 0;   // placed already
+  const injCut = skipInj ? onePer(pickAll(!!prefs.propCap, { inj: true })).filter(o => injOf(o)).length : 0;   // on the injury report
+  const u3Cut = skipU3 ? onePer(pickAll(!!prefs.propCap, { u3: true })).filter(isU3).length : 0;           // under threes
   const keyOf = o => [o.gid, o.pid, o.stat, o.side, o.best.point].join('|');
   const capCut = prefs.propCap ? (k => pickRows(false).filter(o => !k.has(keyOf(o))).length)(new Set(rows.map(keyOf))) : 0;   // bets the cut took off this list
   const sgOf = o => stakeGuide(o.best.prob.win, o.best.ev, b2bOf(o.pl.team, o.g));
@@ -1743,9 +1756,12 @@ function showProps() {
     : `<section class="panel"><h2>Prop value · prices from ${esc(whenTxt(Math.min(...times)))}${Math.max(...times) - Math.min(...times) > 600e3 ? '–' + esc(whenTxt(Math.max(...times))) : ''}</h2>
     <div class="bar" style="margin-bottom:8px"><span class="lab">Show</span>${seg('propView', [['value', 'Value only'], ['all', 'Any edge']], prefs.propView)}
       <label class="small">Min edge <input class="inp" id="propEdge" type="number" inputmode="decimal" step="0.5" min="0" max="50" value="${esc(prefs.propEdge)}" style="width:64px"> %</label>
-      <label class="small">Min odds <input class="inp" id="propMinOdds" type="number" inputmode="decimal" step="0.05" min="1" max="20" value="${esc(minOdds.toFixed(2))}" style="width:68px"></label>
-      <label class="small"><input type="checkbox" id="propCap" ${prefs.propCap ? 'checked' : ''}> Hide model 70%+</label>
-      <label class="small"><input type="checkbox" id="propHidePlaced" ${hidePlaced ? 'checked' : ''}> Hide bets I've placed</label></div>
+      <label class="small">Min odds <input class="inp" id="propMinOdds" type="number" inputmode="decimal" step="0.05" min="1" max="20" value="${esc(minOdds.toFixed(2))}" style="width:68px"></label></div>
+    <div class="bar" style="margin-bottom:8px"><span class="lab">Skip</span>
+      <label class="small"><input type="checkbox" id="propCap" ${prefs.propCap ? 'checked' : ''}> Model 70%+</label>
+      <label class="small"><input type="checkbox" id="propHideInj" ${skipInj ? 'checked' : ''}> On the injury report</label>
+      <label class="small"><input type="checkbox" id="propNoU3" ${skipU3 ? 'checked' : ''}> Under threes</label>
+      <label class="small"><input type="checkbox" id="propHidePlaced" ${hidePlaced ? 'checked' : ''}> Bets I've placed</label></div>
     ${useGap ? `<div class="bar" style="margin-bottom:8px"><span class="lab">Proj past the line</span>${GAP_KEYS.map(([k, l]) => `<label class="small">${l} <input class="inp" data-gap="${k}" type="number" inputmode="decimal" step="0.1" min="0" max="20" value="${esc(prefs.propGap[k])}" style="width:68px"></label>`).join('')}</div>` : ''}
     <div class="bar" style="margin-bottom:8px"><span class="lab">Opponent</span>${seg('propRank', [['any', 'Any'], ['ends', 'Top 8 or bottom 8'], ['with', 'Overs vs top 8 · unders vs bottom 8']], prefs.propRank)}
       <select class="sel" id="propBasis" aria-label="Rank teams on">${RANK_BASIS.map(([k, l]) => `<option value="${k}"${k === prefs.propBasis ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></div>
@@ -1757,6 +1773,8 @@ function showProps() {
       [['over', 'over'], ['under', 'under']].map(([k, l]) => { const n = rows.filter(o => o.side === k).length; return n ? `${n} ${l}${n > 1 ? 's' : ''}` : ''; }).filter(Boolean).join(', ')} · ${
       [...new Set(rows.map(o => o.stat))].map(s => `${rows.filter(o => o.stat === s).length} ${STAT[s].short}`).join(', ')} · ${new Set(rows.map(o => o.pid)).size} player${new Set(rows.map(o => o.pid)).size === 1 ? '' : 's'} in ${new Set(rows.map(o => o.gid)).size} game${new Set(rows.map(o => o.gid)).size === 1 ? '' : 's'}${rows.length > shown.length ? ` · table shows the top ${shown.length}` : ''}</span>` : ''}${
       placedCut ? `<span class="small" style="flex-basis:100%">${placedCut} you've already placed ${placedCut > 1 ? 'are' : 'is'} hidden${TRK.practice ? ' (practice bets)' : ''}</span>` : ''}${
+      injCut ? `<span class="small" style="flex-basis:100%">${injCut} on the injury report hidden (questionable, day-to-day and the like)</span>` : ''}${
+      u3Cut ? `<span class="small" style="flex-basis:100%">${u3Cut} under${u3Cut > 1 ? 's' : ''} on threes hidden</span>` : ''}${
       extraCut ? `<span class="small" style="flex-basis:100%">${extraCut} other line${extraCut > 1 ? 's' : ''} for the same players left out (one bet per player per stat, points or threes)</span>` : ''}${
       capCut ? `<span class="small" style="flex-basis:100%">${capCut} more at model 70%+ hidden (the staking guide cuts them)</span>` : ''}${
       rows.length ? `<span class="small" style="flex-basis:100%">Staking guide: ${[200, 125, 100, 0].map(a => { const n = rows.filter(o => (sgOf(o) || {}).amt === a).length; return n ? `${n} ${a ? `at $${a}` : 'no bet (model 70%+)'}` : ''; }).filter(Boolean).join(', ')}</span>` : ''}</p>
@@ -1781,11 +1799,11 @@ function showProps() {
       : `Nothing matches these filters${oneBook ? ` at ${esc(BOOK_NAME[prefs.propBook])}` : ''} at odds of ${minOdds.toFixed(2)}+${prefs.propView === 'value' ? `, a ${+(edge * 100).toFixed(1)}%+ edge and the projection that far past the line` : ''}.`}</td></tr>`}
     </tbody></table></div>
     ${rows.length > shown.length ? `<p class="note">Showing the top ${shown.length} of ${rows.length}.</p>` : ''}
-    <p class="note"><b>Edge</b> = the model's expected return at the best price (Betfair after commission); <b>value only</b> shows edges at or above your minimum. Every bet needs at least your <b>min odds</b> (1.60 unless you change it). <b>One bet per player per stat</b>: of his lines that pass (over or under, main or alt), the biggest edge shows; points and threes count as one, so he gets whichever of the two has the bigger edge. His page still lists every price.
+    <p class="note"><b>Edge</b> = the model's expected return at the best price (Betfair after commission); <b>value only</b> shows edges at or above your minimum. Every bet needs at least your <b>min odds</b> (1.70 unless you change it). <b>Skip</b>: players on the injury report and unders on threes are left out by default (both lost money in your results to 2 Jan, before and after 19 Dec); untick a box to see them. <b>One bet per player per stat</b>: of his lines that pass (over or under, main or alt), the biggest edge shows; points and threes count as one, so he gets whichever of the two has the bigger edge. His page still lists every price.
       <b>Proj past the line</b> = how far tonight's projection is beyond the line in your bet's direction (over: projection − line; under: line − projection), in points, rebounds and so on; value only also needs at least your minimum for that stat (Others = PRA, the other combos, steals and blocks). If the best price's line is too close, the best price that passes is shown instead. Model = chance from tonight's projection (the same numbers as the player pages, projected game script), assuming he plays, because bets are void if he doesn't take the court. Main lines: each bookie's own line competes and the best return is shown, with the other books under the bet; “or SB …” is the best at Sportsbet/TAB/Betfair when the top price is elsewhere.
       When bookies are <b>level</b> on the best price (same line, same odds) they're all listed under it: tap one to put the bet on your slip at that bookie (+ uses the first). <b>Bookie</b> switches to one bookie's prices only, so the edges, filters and staking guide all use its price.</p>
     <p class="note"><b>Opp rank</b> = where tonight's opponent ranks among all 30 teams for conceding that stat to his position (1st = gives up the most, as on Leaderboards › Conceded). <b>Top 8</b> suits overs, <b>bottom 8</b> unders. Per-position defence numbers are mostly noise this early in a season, and the model % already includes the (shrunk) matchup effect, so the rank filter narrows the list; it doesn't add edge on its own.</p>
-    <p class="note"><b>Stake</b> (under the edge) = the staking guide from your first 611 settled bets (18 Nov – 17 Dec games): <b>$200</b> at a 15–30% edge when the team isn't on a back-to-back (those won 62% where 52% was needed); <b>$125</b> at 10–15%; <b>$100</b> under 10%, at 30%+ or on any back-to-back (back-to-backs won 46%). <b>Model 70%+</b> is cut: those won 49% when the model said 74%, so <b>Hide model 70%+</b> drops any price at 70% or more (a different line for the same bet under 70% can still show).</p>
+    <p class="note"><b>Stake</b> (under the edge) = the staking guide from your first 611 settled bets (18 Nov – 17 Dec games): <b>$200</b> at a 15–30% edge when the team isn't on a back-to-back (those won 62% where 52% was needed); <b>$125</b> at 10–15%; <b>$100</b> under 10%, at 30%+ or on any back-to-back (back-to-backs won 46%). <b>Model 70%+</b> is cut: those won 49% when the model said 74%, so <b>Skip: Model 70%+</b> drops any price at 70% or more (a different line for the same bet under 70% can still show).</p>
     <p class="note">The model's chances have run about 7 points too high overall (61.9% said, 54.5% won), so an edge here is the model's view, not money in the bank. Big edges can mean the bookie knows something the model doesn't (a minutes limit, a role change, late injury news) - check the news before betting.${unmatched.length ? ` Not matched to a player on the slate: ${esc(unmatched.slice(0, 8).join(', '))}${unmatched.length > 8 ? ` and ${unmatched.length - 8} more` : ''}.` : ''}</p>
   </section>`;
   view.innerHTML = fetchPanel + results;
@@ -1809,6 +1827,8 @@ function showProps() {
   onSeg(view, (k, v) => { prefs[k] = v; save(); showProps(); });
   $('#propCap').addEventListener('change', e => { prefs.propCap = e.target.checked; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); });
   $('#propHidePlaced').addEventListener('change', e => { prefs.propHidePlaced = e.target.checked; save(); rerenderProps(); });
+  $('#propHideInj').addEventListener('change', e => { prefs.propHideInj = e.target.checked; save(); rerenderProps(); });
+  $('#propNoU3').addEventListener('change', e => { prefs.propNoU3 = e.target.checked; save(); rerenderProps(); });
   $('#propEdge').addEventListener('change', e => { const v = parseFloat(e.target.value); if (isFinite(v) && v >= 0 && v <= 50) { prefs.propEdge = v; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); } });
   $('#propMinOdds').addEventListener('change', e => { const v = parseFloat(e.target.value); if (isFinite(v) && v >= 1 && v <= 20) { prefs.propMinOdds = Math.round(v * 100) / 100; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); } });
   $('#propBasis').addEventListener('change', e => { prefs.propBasis = e.target.value; save(); const y = window.scrollY; showProps(); window.scrollTo(0, y); });
@@ -2098,6 +2118,7 @@ function renderSlip() {
     openSlip(false); renderSlip(); refreshAddButtons();       // renderSlip while closed just resets the button's count
     rerenderProps();                                 // the bet just placed comes off the Props list
     askClosing();                                   // the cloud takes this game's closing prices just before tip-off
+    stampAtBet([bet]).then(ok => { if (ok) rerenderBets(); });   // and DraftKings' price right now, kept with the bet
     toast(bet.practice ? 'Practice bet placed - it\'s in the Bets tab, kept out of your real totals.' : 'Bet placed - it\'s in the Bets tab.');
     if (location.hash.startsWith('#/bets')) renderTrk();
   };
@@ -2407,6 +2428,11 @@ const unconfirmed = l => { const h = hurtSaved(l); return l.side === 'over' && l
 const HURT_FIX = {
   '401909317|3917376': { src: 'exit', at: 'Q2 0:01', q: 2, min: 17, likely: true, inj: 'Out (has not played since)' },
   '401910127|2991350': { src: 'exit', at: 'Q2 6:01', q: 2, min: 8, likely: true, inj: 'Day-To-Day (Ankle)' } };
+// results fixed by hand where the bookie settled a leg differently from the box score the app read. Applied once per leg
+// (l.resultFix keeps what it was), then the leg counts as set by you, so grading never changes it back.
+// Josh Giddey, DET @ CHI 26 Dec (US), under 7.5 rebounds: the app read 8 from ESPN's box, the official stats say 7, and
+// Sportsbet paid it as a win (user, 2 Jan 2027).
+const RESULT_FIX = { '401910192|4871145|reb|under|7.5': { status: 'Won', actual: 7, why: 'Sportsbet paid it as a win; official stats say 7' } };
 
 // ---- fouls and foul trouble (user asked 2 Dec 2026). Six fouls and a player is out. Trouble goes by the game clock,
 // the usual coaching rule: 2 fouls in the 1st quarter, 3 in the 2nd, 4 in the 3rd, 5 in the 4th or overtime; big
@@ -2502,6 +2528,13 @@ function gradeBets() {
       const hs = fx && hurtSaved(l);
       if (fx && (!hs || (hs.src === 'exit' && !hs.inj)) && canon(l.hurt) !== canon(fx)) { l.hurt = { ...fx }; delete l.exit1h; swept = true; }
       if ((l.status === 'Lost' || (l.why === REFUND_WHY && noHurtRefundAt(b.platform))) && refundLeg(l, true, b)) swept = true;
+      const rf = RESULT_FIX[[l.gid, l.pid, l.stat, l.side, l.line].join('|')];
+      if (rf && !l.resultFix) {
+        l.resultFix = { was: l.status, actual: l.actual ?? null, why: rf.why, at: new Date().toISOString() };
+        l.status = rf.status; l.actual = rf.actual; l.manual = true;
+        delete l.why; delete l.live; delete l.recheck; delete l.early; delete l.fixed;
+        swept = true;
+      }
     }
     if (swept) { BETS.forEach(settleBet); saveBets(); }
     const open = BETS.filter(b => b.legs.some(toGrade));
@@ -2666,6 +2699,88 @@ function recalcClose(l, b) {
   const c = l.close;
   if (c && !c.none) attachClose(l, b, { src: c.src, at: c.at, final: c.final, p: { [l.pid]: { [l.stat]: [c.line, c.over, c.under, ...(c.open || [])] } } });
 }
+// ---- DraftKings' price when you bet (user, 2 Jan 2027: "store the draftkings price when I place"). Read from ESPN's
+// odds API (free and open to the browser: the same DraftKings feed the closing job reads, parsed the same way) right
+// after a bet is logged, and kept on each leg as l.atBet, shaped like l.close: line, over, under, open, vig, fair (the
+// bet's chance with DraftKings' margin out, at the bet's line), fairOdds, ev = your price x fair - 1. STORED ONLY:
+// nothing on the page (edges, filters, staking guide) uses it yet. If the phone couldn't reach ESPN, it tries again
+// when the Bets tab opens, up to 30 minutes after the bet and only before tip-off (after that DK's prices are live ones).
+const DK_CORE = 'https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba';
+const DK_MARKETS = { 'Total Points': 'pts', 'Total Rebounds': 'reb', 'Total Assists': 'ast', 'Total 3-Point Field Goals': 'tpm',
+  'Total Points, Rebounds, and Assists': 'pra', 'Total Points and Rebounds': 'pr', 'Total Points and Assists': 'pa',
+  'Total Assists and Rebounds': 'ra', 'Total Steals': 'stl', 'Total Blocks': 'blk' };
+const DK_LADDERS = { 'Points Milestones': 'pts', 'Rebounds Milestones': 'reb', 'Assists Milestones': 'ast',
+  '3-Point Field Goals Milestones': 'tpm', 'Points + Assists + Rebounds Milestones': 'pra', 'Points + Rebounds Milestones': 'pr',
+  'Points + Assists Milestones': 'pa', 'Rebounds + Assists Milestones': 'ra', 'Steals Milestones': 'stl', 'Blocks Milestones': 'blk' };
+const DK_NOW = {};                 // gid -> { t, p: promise of { src, at, p: { pid: { stat: [line, over, under, open...] } } } or null }
+function dkNow(gid) {
+  const c = DK_NOW[gid];
+  if (c && Date.now() - c.t < 90e3) return c.p;
+  const get = async u => { const r = await fetch(u, { cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); };
+  const p = (async () => {
+    const odds = await get(`${DK_CORE}/events/${gid}/competitions/${gid}/odds?lang=en&region=us`);
+    const it = (odds.items || []).find(x => x.propBets && x.propBets.$ref);
+    const at = new Date().toISOString();
+    if (!it) return { src: 'DraftKings', at, p: {}, none: 'DraftKings had no player props up for this game' };
+    const src = String((it.provider || {}).name || 'DraftKings').replace('Draft Kings', 'DraftKings');
+    const ref = String(it.propBets.$ref).replace(/^http:\/\//, 'https://');
+    let items = [];
+    for (let page = 1; page <= 5; page++) {
+      const d = await get(`${ref}${ref.includes('?') ? '&' : '?'}limit=1000&page=${page}`);
+      items = items.concat(d.items || []);
+      if (page >= (+d.pageCount || 1)) break;
+    }
+    const aid = x => ((((x.athlete || {}).$ref || '').split('/athletes/')[1]) || '').split('?')[0];
+    const num = v => v == null ? NaN : parseFloat(String(v).replace(/\+$/, ''));
+    const pairs = {}, ladder = {};
+    for (const x of items) {
+      const t = (x.type || {}).name, a = aid(x), o = x.odds || {};
+      if (!a || !o.total || !o.decimal) continue;
+      const cur = [num(o.total.value), num(o.decimal.value)];
+      const opn = [num(o.total.open ?? o.total.value), num(o.decimal.open ?? o.decimal.value)];
+      if (![...cur, ...opn].every(isFinite)) continue;
+      if (DK_MARKETS[t]) (pairs[a + '|' + DK_MARKETS[t]] = pairs[a + '|' + DK_MARKETS[t]] || []).push([cur, opn]);
+      else if (DK_LADDERS[t]) ladder[[a, DK_LADDERS[t], cur[0]].join('|')] = cur[1];
+    }
+    const out = {};
+    for (const [k, xs] of Object.entries(pairs)) {           // two prices at one line; the first is the over...
+      if (xs.length !== 2 || xs[0][0][0] !== xs[1][0][0]) continue;
+      let [[over, oo], [under, ou]] = xs;
+      const [a, stat] = k.split('|'), lad = ladder[[a, stat, over[0] + 0.5].join('|')];   // "N+" = over N - 0.5
+      if (lad && Math.abs(under[1] - lad) + 0.05 < Math.abs(over[1] - lad)) [[over, oo], [under, ou]] = [[under, ou], [over, oo]];   // ...unless the ladder says not
+      if (1 / over[1] + 1 / under[1] < 1) continue;          // no margin = not a real two-way pair
+      (out[a] = out[a] || {})[stat] = [over[0], over[1], under[1], oo[0], oo[1], ou[1]];
+    }
+    return { src, at, p: out };
+  })().catch(() => { delete DK_NOW[gid]; return null; });   // not reached: asked again next time
+  DK_NOW[gid] = { t: Date.now(), p };
+  return p;
+}
+function attachAtBet(l, b, G) {
+  const c = G.p && G.p[l.pid] && G.p[l.pid][l.stat];
+  if (!c) { l.atBet = { src: G.src || 'DraftKings', at: G.at, none: G.none || 'no DraftKings line for this player and market' }; return; }
+  const f = closeFair(l, c), o = legOdds(l, b), r4 = x => x == null ? null : +x.toFixed(4);
+  l.atBet = { src: G.src || 'DraftKings', at: G.at, line: c[0], over: c[1], under: c[2], open: c.length > 5 ? [c[3], c[4], c[5]] : null,
+    vig: r4(f.vig), fair: r4(f.p), fairOdds: f.p ? round2(1 / f.p) : null, ev: f.p && o > 1 ? r4(o * f.p - 1) : null, odds: o > 1 ? o : null };
+}
+function recalcAtBet(l, b) {             // after an edit (new price or line), from the DraftKings prices already saved
+  const c = l.atBet;
+  if (c && !c.none) attachAtBet(l, b, { src: c.src, at: c.at, p: { [l.pid]: { [l.stat]: [c.line, c.over, c.under, ...(c.open || [])] } } });
+}
+// legs still without one: placed in the last 30 minutes, game not started. only = the bet just placed.
+async function stampAtBet(only) {
+  const now = Date.now();
+  const need = (only || BETS).flatMap(b => b.legs.map(l => [l, b])).filter(([l, b]) => !l.atBet && l.gid && l.pid && STAT[l.stat]
+    && now - Date.parse(b.placedAt) < 30 * 60e3);
+  if (!need.length) return false;
+  let n = 0;
+  for (const [l, b] of need) if (Date.parse(b.placedAt) >= Date.parse(l.tip_iso)) { l.atBet = { none: 'placed after tip-off' }; n++; }
+  const pre = need.filter(([l]) => !l.atBet && Date.parse(l.tip_iso) > now);
+  const G = Object.fromEntries(await Promise.all([...new Set(pre.map(([l]) => l.gid))].map(async g => [g, await dkNow(g)])));
+  for (const [l, b] of pre) if (!l.atBet && G[l.gid] && BETS.includes(b)) { attachAtBet(l, b, G[l.gid]); n++; }
+  if (n) saveBets();
+  return n > 0;
+}
 // legs without a closing price yet get one once their game is in the file; a game that was never captured gives up
 // 3 hours after tip-off. Returns true if any bet changed (then saved, so it syncs).
 async function refreshCloses() {
@@ -2815,7 +2930,8 @@ function legDetails(l, b) {
       ['Closing line value', l.close.clv != null ? `${sgn(100 * l.close.clv, 1)}% (your ${l.close.odds.toFixed(2)} vs fair ${l.close.fairOdds.toFixed(2)})` : '–'],
       ...(l.close.open ? [['DraftKings opened at', `over ${lineTxt(l.close.open[0])} ${l.close.open[1].toFixed(2)} / under ${l.close.open[2].toFixed(2)}`]] : [])]
       : l.close ? [['Closing price', l.close.none]] : []),
-    ['Result', l.status === 'Pending' ? 'not graded yet' : (l.status === 'Void' ? `void (${l.why || 'set by you'})` : `${l.actual ?? '?'} ${STAT[l.stat].short}${l.min_played != null ? ` in ${l.min_played} min` : ''} - ${l.status}${l.manual ? ' (set by you)' : ''}`)
+    ...(a => !a ? [] : a.none ? [['DraftKings when you bet', a.none]] : [['DraftKings when you bet', `over ${lineTxt(a.line)} ${a.over.toFixed(2)} / under ${a.under.toFixed(2)} · vig ${(100 * a.vig).toFixed(1)}% · fair at your line ${a.fairOdds != null ? a.fairOdds.toFixed(2) : '–'}${a.ev != null ? ` (your ${a.odds.toFixed(2)} is ${sgn(100 * a.ev, 1)}% against it)` : ''} · taken ${whenFull(a.at)}`]])(l.atBet),
+    ['Result', l.status === 'Pending' ? 'not graded yet' : (l.status === 'Void' ? `void (${l.why || 'set by you'})` : `${l.actual ?? '?'} ${STAT[l.stat].short}${l.min_played != null ? ` in ${l.min_played} min` : ''} - ${l.status}${l.resultFix ? ` (corrected: ${l.resultFix.why}; the app had ${l.resultFix.actual ?? '?'}, ${String(l.resultFix.was).toLowerCase()})` : l.manual ? ' (set by you)' : ''}`)
       + (l.live ? ` (settled live ${whenFull(l.early)}; checked again at full time)` : l.early ? ` (settled live ${whenFull(l.early)}${l.fixed ? '' : ', confirmed at full time'})` : '')
       + (l.fixed ? ` - changed at the full-time check: settled ${l.fixed.was.toLowerCase()} ${l.fixed.how || 'live'} on ${l.fixed.live ?? '?'}` : '')
       + (l.recheck ? ' - one more look at the box score 30 min after the buzzer' : '')],
@@ -2957,7 +3073,7 @@ function renderBetsTab(el) {
         if (st !== l.status) { l.status = st; l.manual = st !== 'Pending'; if (st !== 'Won' && st !== 'Lost') l.actual = st === 'Pending' ? null : l.actual; if (st === 'Void') l.why = 'set by you'; delete l.live; delete l.recheck; }
         else if (moved && !l.manual) { l.status = 'Pending'; l.actual = null; delete l.live; delete l.recheck; delete l.early; delete l.fixed; }      // re-grade at the new line
       });
-      b.legs.forEach(l => recalcClose(l, b));          // CLV again at the new price / line, from the saved closing prices
+      b.legs.forEach(l => { recalcClose(l, b); recalcAtBet(l, b); });   // CLV (and DK at the bet) again at the new price / line, from the saved prices
       settleBet(b); saveBets(); EDIT_ID = null; renderTrk();
       gradeBets().then(ch => { if (ch && location.hash.startsWith('#/bets')) renderTrk(); });
       fillHits(b.legs).then(ok => { if (ok) { saveBets(); if (location.hash.startsWith('#/bets')) renderTrk(); } });   // hit rates at the new line
@@ -3139,6 +3255,7 @@ function legsCSV() {
     'injury', 'play_prob', 'matchup', 'rank_season', 'rank_l10', 'rank_effect', 'home_margin', 'total', 'blowout20', 'rest', 'b2b',
     ...HIT_WIN.flatMap(([w]) => [w + '_hits', w + '_games', w + '_push', w + '_avg', w + '_edge']), 'note', 'practice',
     'close_book', 'close_line', 'close_over', 'close_under', 'close_vig', 'close_fair_prob', 'close_fair_odds', 'clv', 'open_line', 'open_over', 'open_under',
+    'dk_bet_at', 'dk_bet_line', 'dk_bet_over', 'dk_bet_under', 'dk_bet_vig', 'dk_bet_fair_prob', 'dk_bet_fair_odds', 'dk_bet_ev',
     'settled_live', 'changed_at_fulltime', 'ingame_injury', 'ingame_injury_at', 'ingame_injury_before_ht', 'ingame_injury_likely', 'fouls', 'foul_trouble', 'void_reason'];
   const q = v => v == null ? '' : /[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
   const rows = [];
@@ -3149,6 +3266,7 @@ function legsCSV() {
       l.inj, l.p, l.matchup, r.season ?? (l.rank && l.rank.basis === 'season' ? l.rank.rank : null), r.l10, r.effect, l.margin, l.total, l.blowout, l.rest, l.b2b == null ? null : l.b2b ? 1 : 0,
       ...HIT_WIN.flatMap(([w]) => { const x = l.hits && l.hits[w], e = hitEdge(x, o); return x ? [x.h, x.n, x.p, x.avg, e == null ? null : +e.toFixed(4)] : [null, null, null, null, null]; }), b.note, isPrac(b) ? 1 : 0,
       ...(() => { const c = l.close && !l.close.none ? l.close : null; return c ? [c.src, c.line, c.over, c.under, c.vig, c.fair, c.fairOdds, c.clv, ...(c.open || [null, null, null])] : Array(11).fill(null); })(),
+      ...(a => a && !a.none ? [a.at, a.line, a.over, a.under, a.vig, a.fair, a.fairOdds, a.ev] : [a && a.none ? 'none: ' + a.none : null, ...Array(7).fill(null)])(l.atBet),
       l.early ? 1 : 0, l.fixed ? l.fixed.was + ' -> ' + l.status : null,
       ...(() => { const h = hurtSaved(l); return h ? [h.src === 'espn' ? 'ESPN: ' + h.st + (h.back ? ', came back' : '') : h.src === 'ej' ? 'ejected' : 'left 1st half, not back', h.at, h.q <= 2 ? 1 : 0, h.src === 'exit' ? (h.likely ? 1 : 0) : 1]
         : h === false ? ['none', null, null, null] : [null, null, null, null]; })(),
@@ -3352,6 +3470,7 @@ function showBets() {
   const lived = refreshLive().then(ok => { if (ok) rerenderBets(); });       // live numbers for games under way
   Promise.all([graded, lived]).then(() => { if (location.hash.startsWith('#/bets')) flushNotes(); });   // bets settled, results changed, injuries
   refreshCloses().then(ok => { if (ok) rerenderBets(); });     // closing prices for bets whose games have tipped off
+  stampAtBet().then(ok => { if (ok) rerenderBets(); });        // DraftKings at the time of a bet the phone couldn't get then
   loadJerseys().then(ok => { if (ok) rerenderBets(); });       // jersey numbers
   askClosing();                                                 // and make sure the cloud is there to take them
 }
